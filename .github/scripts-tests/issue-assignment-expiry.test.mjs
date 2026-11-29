@@ -710,7 +710,7 @@ describe('Phase 6.C — Automated Assignment Expiry & Safety Tests', () => {
 
     const events = [
       { event: 'assigned', created_at: baseAssignedAt.toISOString(), assignee: { login: 'unassignedUser' }, actor: { login: 'github-actions[bot]', type: 'Bot' } },
-      { event: 'unassigned', created_at: new Date(baseAssignedAt.getTime() + 1000).toISOString(), assignee: { login: 'unassignedUser' }, actor: { login: 'github-actions[bot]', type: 'Bot' } }
+      { event: 'unassigned', created_at: new Date(baseExpiresAt.getTime() + 1000).toISOString(), assignee: { login: 'unassignedUser' }, actor: { login: 'github-actions[bot]', type: 'Bot' } }
     ];
 
     const client = createMockClient({
@@ -1683,5 +1683,118 @@ describe('Phase 6.C — Automated Assignment Expiry & Safety Tests', () => {
     assert.ok(notif);
     // Notification uses authoritative event timestamp!
     assert.match(notif.body, /assigned_at=2026-11-20T10:00:30\.000Z/);
+
+    // Second recovery scan must recognize the existing notification (normalized via authoritative timestamp) and not duplicate
+    const summarySecond = await scanAndExpireAssignments({ client, options: { now } });
+    assert.equal(summarySecond.expired, 0);
+    const notifications = client.state.postedComments.filter(c => c.body.includes('assignee=contributorLegacy') && c.body.includes('wocs-assignment-expired:v1'));
+    assert.equal(notifications.length, 1);
+  });
+
+  // 47. Intent-derived metadata cannot cause recovery to publish an expiry notification before authoritative assignment deadline
+  test('47. Intent-derived metadata cannot cause recovery to publish an expiry notification before authoritative assignment deadline', async () => {
+    const issue = {
+      number: 93,
+      state: 'open',
+      locked: false,
+      labels: [{ name: 'wocs' }, { name: 'level 1' }],
+      assignees: []
+    };
+
+    const intentAt = new Date('2026-11-20T10:00:00.000Z');
+    const intentExpiresAt = new Date(intentAt.getTime() + ASSIGNMENT_PR_WINDOW_MS); // 2026-11-26T10:00:00.000Z
+    const eventAt = new Date('2026-11-20T10:00:30.000Z'); // 30s later
+    const authoritativeExpiresAt = new Date(eventAt.getTime() + ASSIGNMENT_PR_WINDOW_MS); // 2026-11-26T10:00:30.000Z
+
+    const intentComment = {
+      id: 2101,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatAssignmentIntentMetadata({ issueNumber: 93, assignee: 'contributorPremature', assignedAt: intentAt, expiresAt: intentExpiresAt })
+    };
+
+    const opComment = {
+      id: 2102,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatExpiryOperationMetadata({ issueNumber: 93, assignee: 'contributorPremature', assignedAt: intentAt, expiresAt: intentExpiresAt })
+    };
+
+    const events = [
+      { event: 'assigned', created_at: eventAt.toISOString(), assignee: { login: 'contributorPremature' }, actor: { login: 'github-actions[bot]', type: 'Bot' } },
+      { event: 'unassigned', created_at: new Date(authoritativeExpiresAt.getTime() + 5000).toISOString(), assignee: { login: 'contributorPremature' }, actor: { login: 'github-actions[bot]', type: 'Bot' } }
+    ];
+
+    const client = createMockClient({
+      openWocsIssues: [issue],
+      comments: new Map([[93, [intentComment, opComment]]]),
+      events: new Map([[93, events]]),
+      pulls: []
+    });
+
+    // Scanner runs at 10:00:15 (after intent-based expiry 10:00:00, but BEFORE authoritative expiry 10:00:30)
+    const scanTimeBefore = new Date('2026-11-26T10:00:15.000Z');
+    const summaryBefore = await scanAndExpireAssignments({ client, options: { now: scanTimeBefore } });
+
+    assert.equal(summaryBefore.expired, 0);
+    assert.equal(client.state.postedComments.length, 0);
+
+    // Later scan after authoritative assignment deadline (10:01:00) DOES publish recovery notification
+    const scanTimeAfter = new Date('2026-11-26T10:01:00.000Z');
+    const summaryAfter = await scanAndExpireAssignments({ client, options: { now: scanTimeAfter } });
+
+    assert.equal(summaryAfter.expired, 1);
+    assert.equal(client.state.postedComments.length, 1);
+    assert.match(client.state.postedComments[0].body, /assigned_at=2026-11-20T10:00:30\.000Z/);
+  });
+
+  // 48. Maintainer manually reassigns contributor between initial provenance check and final removal aborts unassignment
+  test('48. Maintainer manually reassigns contributor between initial provenance check and final removal aborts unassignment', async () => {
+    const setup = makeExpiredSetup({ issueNumber: 94, assignee: 'contributorRace' });
+    const client = createMockClient(setup);
+
+    const initialBotEvent = {
+      event: 'assigned',
+      created_at: baseAssignedAt.toISOString(),
+      assignee: { login: 'contributorRace' },
+      actor: { login: 'github-actions[bot]', type: 'Bot' }
+    };
+
+    let listEventsCalls = 0;
+    client.listIssueEvents = async (issueNum) => {
+      listEventsCalls++;
+      if (listEventsCalls === 1) {
+        // Initial provenance check: bot assigned
+        return [initialBotEvent];
+      }
+      // Between initial check and final removal check: maintainer manually unassigned and reassigned the contributor!
+      const unassignTime = new Date(baseAssignedAt.getTime() + 10000);
+      const reassignTime = new Date(baseAssignedAt.getTime() + 20000);
+      return [
+        initialBotEvent,
+        {
+          event: 'unassigned',
+          created_at: unassignTime.toISOString(),
+          assignee: { login: 'contributorRace' },
+          actor: { login: 'maintainerAdmin', type: 'User' }
+        },
+        {
+          event: 'assigned',
+          created_at: reassignTime.toISOString(),
+          assignee: { login: 'contributorRace' },
+          actor: { login: 'maintainerAdmin', type: 'User' }
+        }
+      ];
+    };
+
+    const now = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    // The unassignment must be safely aborted, preserving the manual reassignment
+    assert.equal(summary.expired, 0);
+    assert.equal(summary.skippedManual, 1);
+    assert.equal(client.state.removedAssignees.length, 0);
+
+    // Contributor remains assigned and no expiry notification is posted
+    const expiredNotifs = client.state.postedComments.filter(c => c.body.includes(MARKERS.ASSIGNMENT_EXPIRED));
+    assert.equal(expiredNotifs.length, 0);
   });
 });

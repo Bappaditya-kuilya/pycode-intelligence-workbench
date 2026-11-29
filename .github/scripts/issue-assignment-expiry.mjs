@@ -128,22 +128,7 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
             const opComment = opItem.comment;
             const opCreatedAtTime = new Date(opComment.created_at || opMeta.assignedAt).getTime();
 
-            // Condition 1: Must be past deadline
-            if (now.getTime() < opMeta.expiresAt.getTime()) {
-              continue;
-            }
-
-            // Condition 2: Must NOT have already been notified for this exact assignment
-            const alreadyNotified = hasAssignmentExpiredNotification(comments, {
-              issueNumber,
-              assignee: opMeta.assignee,
-              assignedAt: opMeta.assignedAt
-            });
-            if (alreadyNotified) {
-              continue;
-            }
-
-            // Condition 3: Resolve assignment event provenance using centralized resolver
+            // Condition 1: Resolve assignment event provenance using centralized resolver
             const provenance = resolveExpiryOperationProvenance({
               events,
               assignee: opMeta.assignee,
@@ -163,9 +148,29 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
               continue;
             }
 
-            const unassignTime = new Date(provenance.unassignEvent.created_at).getTime();
+            // Condition 2: Calculate and enforce the 144-hour deadline using authoritativeExpiresAt
+            if (now.getTime() < provenance.authoritativeExpiresAt.getTime()) {
+              continue;
+            }
 
-            // Condition 4: Check if voluntary /unclaim marker exists for this assignment
+            // Condition 3: Ensure the recorded unassignment event did not precede the authoritative deadline
+            const unassignTime = new Date(provenance.unassignEvent.created_at).getTime();
+            if (unassignTime < provenance.authoritativeExpiresAt.getTime()) {
+              // Unassignment occurred before authoritative deadline -> cannot be a valid automatic expiry
+              continue;
+            }
+
+            // Condition 4: Must NOT have already been notified for this exact assignment (normalized via authoritativeAssignedAt)
+            const alreadyNotified = hasAssignmentExpiredNotification(comments, {
+              issueNumber,
+              assignee: opMeta.assignee,
+              assignedAt: provenance.authoritativeAssignedAt
+            });
+            if (alreadyNotified) {
+              continue;
+            }
+
+            // Condition 5: Check if voluntary /unclaim marker exists for this assignment
             const voluntaryUnclaimComments = comments.filter(c => {
               if (!isTrustedBotComment(c)) return false;
               const unclaim = parseVoluntaryUnclaimMetadata(c.body);
@@ -185,13 +190,13 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
               continue;
             }
 
-            // Condition 5: Unassignment event MUST have occurred after the expiry-operation record was created
+            // Condition 6: Unassignment event MUST have occurred after the expiry-operation record was created
             if (unassignTime < opCreatedAtTime - 2000) {
               // Unassignment occurred before expiry operation
               continue;
             }
 
-            // Condition 6: No qualifying PR was submitted within the authoritative deadline (Fresh PR query)
+            // Condition 7: No qualifying PR was submitted within the authoritative deadline (Fresh PR query)
             let freshRecoveryPrs;
             try {
               freshRecoveryPrs = await client.listPullRequests({ state: 'all' });
@@ -213,13 +218,14 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
 
             // All recovery conditions verified! Publish the assignment-specific expiry notification
             try {
-              await client.createComment(
+              const notifComment = await client.createComment(
                 issueNumber,
                 templates.assignmentExpired(opMeta.assignee, issueNumber, {
                   assignedAt: provenance.authoritativeAssignedAt,
                   expiresAt: provenance.authoritativeExpiresAt
                 })
               );
+              comments.push(notifComment);
               summary.expired++;
             } catch (err) {
               summary.errors.push(`Issue #${issueNumber}: Failed to post recovered expiry notification comment (${err.message})`);
@@ -432,6 +438,38 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
       });
       if (hasQualifyingPrNow) {
         summary.skippedProtectedByPr++;
+        continue;
+      }
+
+      // Re-fetch issue event history immediately before destructive removal to revalidate provenance
+      let preRemovalEvents;
+      try {
+        preRemovalEvents = await client.listIssueEvents(issueNumber);
+      } catch (err) {
+        summary.errors.push(`Issue #${issueNumber}: Failed to retrieve fresh issue events before unassignment (${err.message}). Unassignment aborted for safety.`);
+        continue;
+      }
+
+      const preRemovalProvenance = resolveActiveAssignmentProvenance({
+        events: preRemovalEvents,
+        assignee: currentAssignee,
+        metadataList: assignmentRecords,
+        maxCorrelationSkewMs: 120000
+      });
+
+      if (!preRemovalProvenance.verified) {
+        summary.errors.push(`Issue #${issueNumber}: Pre-removal assignment provenance could not be verified (${preRemovalProvenance.reason}). Aborting removal for safety.`);
+        continue;
+      }
+
+      if (preRemovalProvenance.isManual) {
+        summary.skippedManual++;
+        continue;
+      }
+
+      // Ensure the active assignment still belongs to the exact same assignment event
+      if (preRemovalProvenance.authoritativeAssignedAt.getTime() !== authoritativeAssignedAt.getTime()) {
+        summary.errors.push(`Issue #${issueNumber}: Assignment cycle changed before unassignment. Aborting removal for safety.`);
         continue;
       }
 

@@ -78,6 +78,18 @@ function validateWorkflows() {
       }
     }
 
+    // 1e. Check PR summary workflow permissions contract
+    if (file === 'pull-request-summary.yml') {
+      const hasPullRequestsRead = /pull-requests:\s*read/.test(content);
+      const hasIssuesWrite = /issues:\s*write/.test(content);
+      if (hasPullRequestsRead && hasIssuesWrite) {
+        console.log(`  ✔ Required permissions (issues: write, pull-requests: read) verified`);
+      } else {
+        console.error(`  ❌ pull-request-summary.yml must specify issues: write and pull-requests: read permissions!`);
+        hasErrors = true;
+      }
+    }
+
     // 2. Check permissions block
     if (!content.includes('permissions:')) {
       console.error(`  ❌ Missing top-level permissions block!`);
