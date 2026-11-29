@@ -39,11 +39,11 @@ The automation system is constructed exclusively from native GitHub Actions, the
 | Workflow | File | Trigger Event | Primary Purpose | Permissions |
 |---|---|---|---|---|
 | **Issue Intake** | `.github/workflows/issue-intake.yml` | `issues: [opened]` | Post welcoming comment with assignment & WOCS policies | `issues: write`, `contents: read` |
-| **Issue Commands** | `.github/workflows/issue-commands.yml` | `issue_comment: [created]` | Process `/claim`, `/assign`, `/unclaim`, `/status`, `/help`, and maintainer `/level` | `issues: write`, `pull-requests: write`, `contents: read`, `actions: write` |
+| **Issue Commands** | `.github/workflows/issue-commands.yml` | `issue_comment: [created]` | Process `/claim`, `/assign`, `/unclaim`, `/status`, `/help`, and maintainer `/level` | `issues: write`, `pull-requests: read`, `contents: read`, `actions: write` |
 | **Issue Assignment Expiry** | `.github/workflows/issue-assignment-expiry.yml` | `schedule: [0 * * * *]`, `workflow_dispatch` | Scan and release expired automated assignments exceeding 6-day (144h) deadline without qualifying PR | `issues: write`, `pull-requests: read`, `contents: read` |
 | **Pull Request CI** | `.github/workflows/pull-request-ci.yml` | `pull_request: [opened, synchronize, reopened, ready_for_review]` | Run backend test matrices (Python 3.11, 3.13), frontend checks (lint, tsc, build), and maintainer automation tests | `contents: read` |
-| **Pull Request Policy** | `.github/workflows/pull-request-policy.yml` | `pull_request_target: [opened, synchronize, reopened, edited, ready_for_review]`, `workflow_dispatch: [pr_number]` | Enforce branch target, issue linkage, assignment, AI disclosure, and WOCS labels from trusted base ref (fails closed on API error) | `contents: read`, `pull-requests: read`, `issues: read`, `statuses: write` |
-| **Pull Request Summary & Intake** | `.github/workflows/pull-request-summary.yml` | `workflow_run: [completed]` on PR CI | Post/update consolidated CI summary comment and deliver PR contributor onboarding welcome with WhatsApp invitation | `pull-requests: write`, `issues: write`, `actions: read`, `contents: read` |
+| **Pull Request Policy** | `.github/workflows/pull-request-policy.yml` | `pull_request_target: [opened, synchronize, reopened, edited, ready_for_review]`, `workflow_dispatch: [pr_number]` | Enforce branch target, issue linkage, assignment, AI disclosure, and WOCS labels from trusted base ref (fails closed on API error) | `contents: read`, `pull-requests: read`, `issues: read` |
+| **Pull Request Summary & Intake** | `.github/workflows/pull-request-summary.yml` | `workflow_run: [completed]` on PR CI | Post/update consolidated CI summary comment and deliver PR contributor onboarding welcome with WhatsApp invitation | `pull-requests: read`, `issues: write`, `actions: read`, `contents: read` |
 
 ---
 
@@ -71,7 +71,7 @@ Commands are parsed with strict token-level matching. Commands embedded in ordin
   - **Cross-Issue Protection:** Because the queue is serialized at the repository level rather than per-issue, simultaneous claims submitted by the same contributor on different issues cannot race or bypass the 3-active-WOCS-issue limit. The subsequent request is serialized until the earlier completes its assignment and updates GitHub state, ensuring the second request re-evaluates the fresh quota and is rejected once 3 active issues are reached.
   - **Shared Expiry Serialization:** The scheduled assignment expiry scanner (`issue-assignment-expiry.yml`) shares the exact same concurrency group, ensuring that expiry scanning and unassignment cannot race with `/claim`, `/assign`, or `/unclaim`.
   - **Safe Expiry Verification & Failure Boundary:**
-    - Prior to unassigning, the scanner confirms the presence of trusted bot metadata, checks issue-event actors, checks for qualifying timely PRs, persists an assignment-specific expiry operation record, and re-verifies issue state.
+    - Prior to unassigning, the scanner confirms the presence of trusted bot metadata, checks issue-event actors, checks for qualifying timely PRs, persists an assignment-specific expiry operation record, re-verifies issue state, and re-evaluates both issue events and fresh PR snapshots immediately before destructive removal. These final checks significantly reduce race risks, though separate GitHub API calls cannot eliminate changes occurring after the final read.
     - Manual maintainer assignments and voluntary contributor `/unclaim` actions are strictly exempted from automatic expiry.
     - If event history, actors, or PR protection cannot be definitively established, the scanner fails safely without modifying assignees.
   - **Verification Flow:** The bot re-fetches the issue state, verifies that no assignee exists, queries the contributor's paginated active WOCS issue list across all pages (100 items per page, excluding PRs), executes the assignment API call, and verifies the final updated assignee list.
@@ -145,12 +145,12 @@ The `Pull Request Policy` workflow (`.github/workflows/pull-request-policy.yml`)
    - Untrusted PR head code is **never** checked out.
    - Contributor-controlled scripts, packages, or binaries are never executed.
    - PR metadata is ingested strictly via trusted GitHub API endpoints.
-   - The workflow uses explicit least-privilege permissions (`contents: read`, `pull-requests: read`, `issues: read`, `statuses: write`).
+   - The workflow uses explicit least-privilege permissions (`contents: read`, `pull-requests: read`, `issues: read`).
 4. **Privileged Summary Isolation:** The automated summary comment workflow uses `workflow_run` (which runs in the default branch context). It:
    - Does not check out PR code.
    - Does not run PR scripts or commands.
    - Does not download or execute untrusted workflow artifacts.
-   - Relies strictly on trusted GitHub API metadata and hardened job conclusion verification across all 4 expected jobs.
+   - Relies strictly on trusted GitHub API metadata and hardened job conclusion verification across all 5 expected jobs.
    - Implements paginated comment searching across all pages and fails closed if comment retrieval fails (preventing duplicate comment spam).
 5. **Action Pinning & Node 24 Runtime:** All external GitHub Actions are pinned to full-length 40-character commit SHAs with semantic tag comments. Actions are upgraded to Node 24-compatible releases (`actions/checkout@v7.0.1`, `actions/setup-node@v7.1.0`, `actions/setup-python@v7.1.0`, `astral-sh/setup-uv@v10.4.0`) ahead of GitHub's scheduled Node 20 runner deprecation.
 6. **No Shell Code Interpolation:** Untrusted comment text and issue bodies are never interpolated into shell scripts (`run: ... ${{ github.event... }}`). All dynamic payloads are accessed via Node.js parsing `process.env.GITHUB_EVENT_PATH`.
@@ -163,9 +163,10 @@ Every workflow enforces explicit least-privilege permissions without repository 
 |---|---|---|
 | `issue-intake.yml` | `contents: read`, `issues: write` | Post welcoming comment on new issues. |
 | `issue-commands.yml` | `contents: read`, `issues: write`, `pull-requests: read`, `actions: write` | Assign issues, read PR details, update PR labels via issues API, and dispatch `pull-request-policy.yml` upon `/level` command. `actions: write` is strictly required by the GitHub Actions API for `workflow_dispatch`. |
+| `issue-assignment-expiry.yml` | `contents: read`, `issues: write`, `pull-requests: read` | Release expired assignments via issues API, query repository pull requests to verify PR protection, and post expiry notifications. |
 | `pull-request-ci.yml` | `contents: read` | Read-only matrix CI execution across Python 3.11/3.13, frontend, and maintainer automation tests. |
 | `pull-request-policy.yml` | `contents: read`, `pull-requests: read`, `issues: read` | Read-only policy validation of PR and linked issue metadata from trusted base branch. |
-| `pull-request-summary.yml` | `contents: read`, `actions: read`, `issues: write` | Read CI run job conclusions from Actions API, check out default branch to run trusted summary script, and post/update the pinned summary comment via issues API. |
+| `pull-request-summary.yml` | `contents: read`, `actions: read`, `issues: write`, `pull-requests: read` | Read CI run job conclusions from Actions API, query Pull Requests API for associated PR, check out default branch to run trusted summary script, and post/update the pinned summary comment via issues API. |
 
 ---
 
