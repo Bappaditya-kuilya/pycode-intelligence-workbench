@@ -8,7 +8,11 @@
 
 import { parseCommand, extractLinkedIssueNumber } from './lib/command-parser.mjs';
 import * as templates from './lib/response-templates.mjs';
-import { MAX_ACTIVE_WOCS_ISSUES, ASSIGNMENT_PR_WINDOW_MS } from './lib/constants.mjs';
+import {
+  MAX_ACTIVE_WOCS_ISSUES,
+  ASSIGNMENT_PR_WINDOW_MS,
+  formatAssignmentIntentMetadata
+} from './lib/constants.mjs';
 
 export const DEFAULT_AUTHORIZED_ROLES = ['admin', 'maintain', 'write'];
 export const VALID_LEVELS = ['1', '2', '3'];
@@ -301,6 +305,86 @@ export function createGitHubClient(token, repoFull, fetchFn = globalThis.fetch) 
         body: JSON.stringify({ ref, inputs })
       });
     }
+  };
+}
+
+/**
+ * Safely executes and verifies rollback of an assignment when a post-assignment step fails.
+ *
+ * @param {object} client - GitHub API client
+ * @param {number} issueNumber - Issue number
+ * @param {string} commentAuthor - Contributor to remove
+ * @returns {Promise<{
+ *   status: 'success' | 'failed' | 'unverified' | 'skipped_other_assignee',
+ *   verified: boolean,
+ *   message: string
+ * }>}
+ */
+async function executeAssignmentRollback(client, issueNumber, commentAuthor) {
+  let liveIssue;
+  try {
+    liveIssue = await client.getIssue(issueNumber);
+  } catch (err) {
+    return {
+      status: 'failed',
+      verified: false,
+      message: `Failed to re-fetch issue #${issueNumber} before rollback (${err.message})`
+    };
+  }
+
+  const liveAssignees = (liveIssue.assignees || []).map(a => a.login);
+  if (liveAssignees.length === 0) {
+    return {
+      status: 'success',
+      verified: true,
+      message: `No assignees present on issue #${issueNumber}`
+    };
+  }
+
+  if (liveAssignees.length !== 1 || liveAssignees[0] !== commentAuthor) {
+    return {
+      status: 'skipped_other_assignee',
+      verified: false,
+      message: `Contributor @${commentAuthor} is not the sole assignee on issue #${issueNumber} (current: ${liveAssignees.join(', ')}). Rollback aborted to protect other assignees.`
+    };
+  }
+
+  // Attempt removeAssignees
+  try {
+    await client.removeAssignees(issueNumber, [commentAuthor]);
+  } catch (err) {
+    return {
+      status: 'failed',
+      verified: false,
+      message: `GitHub API removeAssignees failed (${err.message})`
+    };
+  }
+
+  // Re-verify removal against fresh GitHub state
+  let verifiedIssue;
+  try {
+    verifiedIssue = await client.getIssue(issueNumber);
+  } catch (err) {
+    return {
+      status: 'unverified',
+      verified: false,
+      message: `Assignee removal called, but verification re-fetch failed (${err.message})`
+    };
+  }
+
+  const verifiedAssignees = (verifiedIssue.assignees || []).map(a => a.login);
+  if (verifiedAssignees.includes(commentAuthor)) {
+    return {
+      status: 'failed',
+      verified: false,
+      message: `Contributor @${commentAuthor} remains assigned on issue #${issueNumber} after removal attempt`
+    };
+  }
+
+  return {
+    status: 'success',
+    verified: true,
+    message: `Assignment for @${commentAuthor} on issue #${issueNumber} was safely rolled back and verified`
   };
 }
 
@@ -632,7 +716,33 @@ export async function handleIssueComment({ client, event, options = {} }) {
       return { handled: true, action: 'claim_rejected_max_issues' };
     }
 
-    // 7. Perform assignment
+    // 7. Transaction Phase 1: Capture intended assignment parameters and establish durable intent
+    const assignedAt = options.now ? new Date(options.now) : new Date();
+    const expiresAt = new Date(assignedAt.getTime() + ASSIGNMENT_PR_WINDOW_MS);
+
+    // Persist durable, trusted assignment-intent record before modifying GitHub assignees
+    const intentRecord = formatAssignmentIntentMetadata({
+      issueNumber,
+      assignee: commentAuthor,
+      assignedAt,
+      expiresAt
+    });
+
+    try {
+      await client.createComment(
+        issueNumber,
+        `${intentRecord}\n<!-- assignment intent established for @${commentAuthor} -->`
+      );
+    } catch (intentErr) {
+      // If intent cannot be established, do not attempt assignment
+      await client.createComment(
+        issueNumber,
+        `Hi @${commentAuthor}, automated assignment could not be initiated due to a GitHub API error (${intentErr.message}). Please try again shortly.`
+      );
+      return { handled: true, action: 'claim_failed_intent_error' };
+    }
+
+    // 8. Transaction Phase 2: Perform GitHub assignment
     try {
       await client.addAssignees(issueNumber, [commentAuthor]);
     } catch (err) {
@@ -643,13 +753,24 @@ export async function handleIssueComment({ client, event, options = {} }) {
       return { handled: true, action: 'claim_failed_api_error' };
     }
 
-    // 8. Single-contributor assignment guarantee: Re-fetch and confirm
-    const updatedIssue = await client.getIssue(issueNumber);
+    // 9. Transaction Phase 3: Post-assignment verification and confirmation
+    // Failure-sensitive zone: if anything fails here, execute reliable rollback
+    let updatedIssue;
+    try {
+      updatedIssue = await client.getIssue(issueNumber);
+    } catch (fetchErr) {
+      console.error(`Post-assignment getIssue failed on issue #${issueNumber}: ${fetchErr.message}`);
+      const rollback = await executeAssignmentRollback(client, issueNumber, commentAuthor);
+      if (rollback.verified) {
+        throw new Error(`Post-assignment verification failed on issue #${issueNumber} (${fetchErr.message}). Assignment for @${commentAuthor} was safely rolled back and verified.`);
+      } else {
+        throw new Error(`Post-assignment verification failed on issue #${issueNumber} (${fetchErr.message}). Rollback failed or could not be verified (${rollback.message}). Assignment for @${commentAuthor} may still be active on GitHub.`);
+      }
+    }
+
     const updatedAssignees = (updatedIssue.assignees || []).map(a => a.login);
 
     if (updatedAssignees.includes(commentAuthor) && updatedAssignees.length === 1) {
-      const assignedAt = options.now ? new Date(options.now) : new Date();
-      const expiresAt = new Date(assignedAt.getTime() + ASSIGNMENT_PR_WINDOW_MS);
       try {
         await client.createComment(
           issueNumber,
@@ -661,19 +782,13 @@ export async function handleIssueComment({ client, event, options = {} }) {
         );
         return { handled: true, action: 'claim_approved' };
       } catch (commentErr) {
-        console.error(`Failed to publish assignment confirmation comment on issue #${issueNumber}: ${commentErr.message}`);
-        // Safe rollback recovery: re-fetch issue and verify if commentAuthor is still the sole assignee
-        try {
-          const liveIssue = await client.getIssue(issueNumber);
-          const liveAssignees = (liveIssue.assignees || []).map(a => a.login);
-          if (liveAssignees.length === 1 && liveAssignees[0] === commentAuthor) {
-            await client.removeAssignees(issueNumber, [commentAuthor]);
-            console.warn(`Safely rolled back untracked assignment for @${commentAuthor} on issue #${issueNumber}`);
-          }
-        } catch (rollbackErr) {
-          console.error(`Rollback attempt failed for issue #${issueNumber}: ${rollbackErr.message}`);
+        console.error(`Post-assignment confirmation comment failed on issue #${issueNumber}: ${commentErr.message}`);
+        const rollback = await executeAssignmentRollback(client, issueNumber, commentAuthor);
+        if (rollback.verified) {
+          throw new Error(`Assignment confirmation comment failed to publish on issue #${issueNumber} (${commentErr.message}). Assignment for @${commentAuthor} was safely rolled back and verified.`);
+        } else {
+          throw new Error(`Assignment confirmation comment failed to publish on issue #${issueNumber} (${commentErr.message}). Rollback failed or could not be verified (${rollback.message}). Assignment for @${commentAuthor} may still be active on GitHub.`);
         }
-        throw new Error(`Assignment confirmation comment failed to publish on issue #${issueNumber} (${commentErr.message}). Untracked assignment was safely rolled back.`);
       }
     } else if (updatedAssignees.length > 0 && !updatedAssignees.includes(commentAuthor)) {
       // Race condition lost

@@ -9,7 +9,8 @@ import {
   ASSIGNMENT_PR_WINDOW_MS,
   WHATSAPP_GROUP_URL,
   MARKERS,
-  formatAssignmentMetadata
+  formatAssignmentMetadata,
+  formatAssignmentExpiredMetadata
 } from './constants.mjs';
 
 export { MARKERS };
@@ -275,12 +276,25 @@ ${reason}`;
 
 /**
  * Expiry notification posted when 6-day deadline expires without qualifying PR.
+ * Includes versioned assignment-specific marker when assignment metadata is supplied.
  * @param {string} username - Contributor login unassigned
  * @param {number} issueNumber - Expired issue number
+ * @param {object} [options]
+ * @param {Date | string | number} [options.assignedAt] - Original assignment timestamp
+ * @param {Date | string | number} [options.expiresAt] - Deadline timestamp
  * @returns {string} Markdown formatted comment body
  */
-export function assignmentExpired(username, issueNumber) {
-  return `${MARKERS.ASSIGNMENT_EXPIRED}
+export function assignmentExpired(username, issueNumber, options = {}) {
+  const marker = options.assignedAt
+    ? formatAssignmentExpiredMetadata({
+        issueNumber,
+        assignee: username,
+        assignedAt: options.assignedAt,
+        expiresAt: options.expiresAt || new Date(new Date(options.assignedAt).getTime() + ASSIGNMENT_PR_WINDOW_MS)
+      })
+    : MARKERS.ASSIGNMENT_EXPIRED_LEGACY;
+
+  return `${marker}
 Hi @${username},
 
 The six-day pull request submission deadline for this issue (#${issueNumber}) has expired.

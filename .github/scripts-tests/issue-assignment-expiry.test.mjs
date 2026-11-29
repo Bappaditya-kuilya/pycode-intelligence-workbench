@@ -10,7 +10,14 @@ import {
   TRUSTED_BOT_LOGIN,
   isTrustedBotComment,
   formatAssignmentMetadata,
-  parseAssignmentMetadata
+  parseAssignmentMetadata,
+  formatAssignmentIntentMetadata,
+  parseAssignmentIntentMetadata,
+  formatExpiryOperationMetadata,
+  parseExpiryOperationMetadata,
+  formatAssignmentExpiredMetadata,
+  parseAssignmentExpiredMetadata,
+  hasAssignmentExpiredNotification
 } from '../scripts/lib/constants.mjs';
 import * as templates from '../scripts/lib/response-templates.mjs';
 
@@ -247,7 +254,8 @@ describe('Phase 6.C — Automated Assignment Expiry & Safety Tests', () => {
       {
         event: 'assigned',
         created_at: eventTime.toISOString(),
-        assignee: { login: eventAssignee }
+        assignee: { login: eventAssignee },
+        actor: { login: 'github-actions[bot]', type: 'Bot' }
       }
     ];
 
@@ -255,7 +263,8 @@ describe('Phase 6.C — Automated Assignment Expiry & Safety Tests', () => {
       eventsList.push({
         event: 'unassigned',
         created_at: new Date(eventTime.getTime() + 1000).toISOString(),
-        assignee: { login: eventAssignee }
+        assignee: { login: eventAssignee },
+        actor: { login: 'github-actions[bot]', type: 'Bot' }
       });
     }
 
@@ -303,9 +312,11 @@ describe('Phase 6.C — Automated Assignment Expiry & Safety Tests', () => {
     assert.deepEqual(client.state.removedAssignees[0].assignees, ['contributorA']);
 
     // Check expiry notification comment
-    assert.equal(client.state.postedComments.length, 1);
-    const comment = client.state.postedComments[0].body;
-    assert.match(comment, /<!-- wocs-assignment-expired:v1 -->/);
+    assert.equal(client.state.postedComments.length, 2);
+    const opRecord = client.state.postedComments[0].body;
+    assert.match(opRecord, /<!-- wocs-expiry-operation:v1/);
+    const comment = client.state.postedComments[1].body;
+    assert.match(comment, /<!-- wocs-assignment-expired:v1/);
     assert.match(comment, /@contributorA/);
     assert.match(comment, /six-day pull request submission deadline for this issue \(#50\) has expired/i);
     assert.match(comment, /automatically released/i);
@@ -535,7 +546,9 @@ describe('Phase 6.C — Automated Assignment Expiry & Safety Tests', () => {
     const summary = await scanAndExpireAssignments({ client, options: { now } });
 
     assert.equal(summary.expired, 0);
-    assert.equal(client.state.postedComments.length, 0);
+    assert.equal(client.state.postedComments.length, 1);
+    assert.match(client.state.postedComments[0].body, /<!-- wocs-expiry-operation:v1/);
+    assert.ok(!client.state.postedComments.some(c => c.body.includes('wocs-assignment-expired')));
     assert.ok(summary.errors.some(e => e.includes('removeAssignees failed')));
   });
 
@@ -548,12 +561,12 @@ describe('Phase 6.C — Automated Assignment Expiry & Safety Tests', () => {
     // Run 1: unassigns and posts comment
     const summary1 = await scanAndExpireAssignments({ client, options: { now } });
     assert.equal(summary1.expired, 1);
-    assert.equal(client.state.postedComments.length, 1);
+    assert.equal(client.state.postedComments.length, 2);
 
     // Run 2: issue now has 0 assignees, should gracefully skip
     const summary2 = await scanAndExpireAssignments({ client, options: { now } });
     assert.equal(summary2.expired, 0);
-    assert.equal(client.state.postedComments.length, 1);
+    assert.equal(client.state.postedComments.length, 2);
   });
 
   // 18. Forged metadata from ordinary user is ignored (manual assignment preserved)
@@ -668,7 +681,7 @@ describe('Phase 6.C — Automated Assignment Expiry & Safety Tests', () => {
     assert.equal(listPullRequestsCalls, 1, 'listPullRequests should be called exactly once and cached');
   });
 
-  // 23. Recovery retry: unassigned expired issue without notification retries and posts missing notification
+  // 23. Recovery retry: unassigned expired issue with trusted op record and bot actor retries and posts missing notification
   test('23. Unassigned expired issue without notification retries and posts missing notification', async () => {
     const issue = {
       number: 60,
@@ -678,20 +691,26 @@ describe('Phase 6.C — Automated Assignment Expiry & Safety Tests', () => {
       assignees: [] // Unassigned from previous run where notification failed
     };
 
-    const comment = {
+    const assignComment = {
       id: 201,
       user: { login: 'github-actions[bot]', type: 'Bot' },
       body: formatAssignmentMetadata({ assignee: 'unassignedUser', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
     };
 
+    const opComment = {
+      id: 202,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatExpiryOperationMetadata({ issueNumber: 60, assignee: 'unassignedUser', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
+    };
+
     const events = [
-      { event: 'assigned', created_at: baseAssignedAt.toISOString(), assignee: { login: 'unassignedUser' } },
-      { event: 'unassigned', created_at: new Date(baseAssignedAt.getTime() + 1000).toISOString(), assignee: { login: 'unassignedUser' } }
+      { event: 'assigned', created_at: baseAssignedAt.toISOString(), assignee: { login: 'unassignedUser' }, actor: { login: 'github-actions[bot]', type: 'Bot' } },
+      { event: 'unassigned', created_at: new Date(baseAssignedAt.getTime() + 1000).toISOString(), assignee: { login: 'unassignedUser' }, actor: { login: 'github-actions[bot]', type: 'Bot' } }
     ];
 
     const client = createMockClient({
       openWocsIssues: [issue],
-      comments: new Map([[60, [comment]]]),
+      comments: new Map([[60, [assignComment, opComment]]]),
       events: new Map([[60, events]]),
       pulls: []
     });
@@ -701,12 +720,389 @@ describe('Phase 6.C — Automated Assignment Expiry & Safety Tests', () => {
 
     assert.equal(summary.expired, 1);
     assert.equal(client.state.postedComments.length, 1);
-    assert.match(client.state.postedComments[0].body, /<!-- wocs-assignment-expired:v1 -->/);
+    assert.match(client.state.postedComments[0].body, /<!-- wocs-assignment-expired:v1/);
     assert.match(client.state.postedComments[0].body, /@unassignedUser/);
 
     // Subsequent run is idempotent
     const summary2 = await scanAndExpireAssignments({ client, options: { now } });
     assert.equal(summary2.expired, 0);
     assert.equal(client.state.postedComments.length, 1);
+  });
+
+  // 24. Maintainer manually unassigns contributor before expiry -> no notification posted
+  test('24. Maintainer manually unassigns contributor before expiry does not trigger expiry notification', async () => {
+    const issue = {
+      number: 61,
+      state: 'open',
+      locked: false,
+      labels: [{ name: 'wocs' }, { name: 'level 1' }],
+      assignees: [] // Maintainer removed assignee
+    };
+
+    const assignComment = {
+      id: 301,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatAssignmentMetadata({ assignee: 'contributorX', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
+    };
+
+    const events = [
+      { event: 'assigned', created_at: baseAssignedAt.toISOString(), assignee: { login: 'contributorX' }, actor: { login: 'github-actions[bot]', type: 'Bot' } },
+      { event: 'unassigned', created_at: new Date(baseAssignedAt.getTime() + 3600000).toISOString(), assignee: { login: 'contributorX' }, actor: { login: 'maintainerAlice', type: 'User' } }
+    ];
+
+    const client = createMockClient({
+      openWocsIssues: [issue],
+      comments: new Map([[61, [assignComment]]]),
+      events: new Map([[61, events]]),
+      pulls: []
+    });
+
+    const now = new Date(baseAssignedAt.getTime() + 7200000); // 2 hours after assignment
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 0);
+    assert.equal(client.state.postedComments.length, 0);
+  });
+
+  // 25. Maintainer manually unassigns contributor after deadline -> actor is human, no expiry notification posted
+  test('25. Maintainer manually unassigns contributor after deadline does not post false expiry notification', async () => {
+    const issue = {
+      number: 62,
+      state: 'open',
+      locked: false,
+      labels: [{ name: 'wocs' }, { name: 'level 1' }],
+      assignees: []
+    };
+
+    const assignComment = {
+      id: 401,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatAssignmentMetadata({ assignee: 'contributorY', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
+    };
+
+    const events = [
+      { event: 'assigned', created_at: baseAssignedAt.toISOString(), assignee: { login: 'contributorY' }, actor: { login: 'github-actions[bot]', type: 'Bot' } },
+      { event: 'unassigned', created_at: new Date(baseExpiresAt.getTime() + 1000).toISOString(), assignee: { login: 'contributorY' }, actor: { login: 'maintainerBob', type: 'User' } }
+    ];
+
+    const client = createMockClient({
+      openWocsIssues: [issue],
+      comments: new Map([[62, [assignComment]]]),
+      events: new Map([[62, events]]),
+      pulls: []
+    });
+
+    const now = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 0);
+    assert.equal(client.state.postedComments.length, 0);
+  });
+
+  // 26. Contributor voluntarily uses /unclaim -> no false expiry notification
+  test('26. Voluntary unclaim by contributor does not trigger expiry notification', async () => {
+    const issue = {
+      number: 63,
+      state: 'open',
+      locked: false,
+      labels: [{ name: 'wocs' }, { name: 'level 1' }],
+      assignees: []
+    };
+
+    const assignComment = {
+      id: 501,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatAssignmentMetadata({ assignee: 'contributorZ', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
+    };
+
+    const events = [
+      { event: 'assigned', created_at: baseAssignedAt.toISOString(), assignee: { login: 'contributorZ' }, actor: { login: 'github-actions[bot]', type: 'Bot' } },
+      { event: 'unassigned', created_at: new Date(baseAssignedAt.getTime() + 5000).toISOString(), assignee: { login: 'contributorZ' }, actor: { login: 'contributorZ', type: 'User' } }
+    ];
+
+    const client = createMockClient({
+      openWocsIssues: [issue],
+      comments: new Map([[63, [assignComment]]]),
+      events: new Map([[63, events]]),
+      pulls: []
+    });
+
+    const now = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 0);
+    assert.equal(client.state.postedComments.length, 0);
+  });
+
+  // 27. Bot unassignment without an expiry operation record -> skipped
+  test('27. Bot unassignment without an expiry operation record is skipped', async () => {
+    const issue = {
+      number: 64,
+      state: 'open',
+      locked: false,
+      labels: [{ name: 'wocs' }, { name: 'level 1' }],
+      assignees: []
+    };
+
+    const assignComment = {
+      id: 601,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatAssignmentMetadata({ assignee: 'contributorW', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
+    };
+
+    // Events show bot unassigned, but NO expiry operation record was created in comments
+    const events = [
+      { event: 'assigned', created_at: baseAssignedAt.toISOString(), assignee: { login: 'contributorW' }, actor: { login: 'github-actions[bot]', type: 'Bot' } },
+      { event: 'unassigned', created_at: new Date(baseExpiresAt.getTime() + 1000).toISOString(), assignee: { login: 'contributorW' }, actor: { login: 'github-actions[bot]', type: 'Bot' } }
+    ];
+
+    const client = createMockClient({
+      openWocsIssues: [issue],
+      comments: new Map([[64, [assignComment]]]),
+      events: new Map([[64, events]]),
+      pulls: []
+    });
+
+    const now = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 0);
+    assert.equal(client.state.postedComments.length, 0);
+  });
+
+  // 28. Expiry operation record exists, but unassignment was performed by human -> skipped
+  test('28. Expiry operation record exists but human performed unassignment is skipped', async () => {
+    const issue = {
+      number: 65,
+      state: 'open',
+      locked: false,
+      labels: [{ name: 'wocs' }, { name: 'level 1' }],
+      assignees: []
+    };
+
+    const assignComment = {
+      id: 701,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatAssignmentMetadata({ assignee: 'contributorV', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
+    };
+
+    const opComment = {
+      id: 702,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatExpiryOperationMetadata({ issueNumber: 65, assignee: 'contributorV', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
+    };
+
+    // Unassigned by maintainer instead of bot
+    const events = [
+      { event: 'assigned', created_at: baseAssignedAt.toISOString(), assignee: { login: 'contributorV' }, actor: { login: 'github-actions[bot]', type: 'Bot' } },
+      { event: 'unassigned', created_at: new Date(baseExpiresAt.getTime() + 2000).toISOString(), assignee: { login: 'contributorV' }, actor: { login: 'maintainerCarol', type: 'User' } }
+    ];
+
+    const client = createMockClient({
+      openWocsIssues: [issue],
+      comments: new Map([[65, [assignComment, opComment]]]),
+      events: new Map([[65, events]]),
+      pulls: []
+    });
+
+    const now = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 0);
+    assert.equal(client.state.postedComments.length, 0);
+  });
+
+  // 29. Expiry operation record creation failure safely aborts unassignment
+  test('29. Expiry operation record creation failure safely aborts unassignment', async () => {
+    const setup = makeExpiredSetup();
+    const client = createMockClient(setup);
+    // Simulate createComment failure when persisting the expiry operation record
+    client.createComment = async () => {
+      throw new Error('API createComment 503 Service Unavailable');
+    };
+
+    const now = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 0);
+    assert.equal(client.state.removedAssignees.length, 0);
+    assert.ok(summary.errors.some(e => e.includes('Failed to persist expiry operation record')));
+  });
+
+  // 30. Missing event actor information fails safely without posting false expiry notification
+  test('30. Missing event actor information fails safely without notification', async () => {
+    const issue = {
+      number: 66,
+      state: 'open',
+      locked: false,
+      labels: [{ name: 'wocs' }, { name: 'level 1' }],
+      assignees: []
+    };
+
+    const assignComment = {
+      id: 801,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatAssignmentMetadata({ assignee: 'contributorU', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
+    };
+
+    const opComment = {
+      id: 802,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatExpiryOperationMetadata({ issueNumber: 66, assignee: 'contributorU', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
+    };
+
+    // Missing actor
+    const events = [
+      { event: 'assigned', created_at: baseAssignedAt.toISOString(), assignee: { login: 'contributorU' }, actor: { login: 'github-actions[bot]', type: 'Bot' } },
+      { event: 'unassigned', created_at: new Date(baseExpiresAt.getTime() + 1000).toISOString(), assignee: { login: 'contributorU' }, actor: null }
+    ];
+
+    const client = createMockClient({
+      openWocsIssues: [issue],
+      comments: new Map([[66, [assignComment, opComment]]]),
+      events: new Map([[66, events]]),
+      pulls: []
+    });
+
+    const now = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 0);
+    assert.equal(client.state.postedComments.length, 0);
+    assert.ok(summary.errors.some(e => e.includes('missing actor information')));
+  });
+
+  // 31. Assignment-specific notification idempotency across different contributors on same issue
+  test('31. Multiple sequential contributors on same issue receive distinct notifications', async () => {
+    // Round 1: Alice assigned on issue #70, expires
+    const issue = {
+      number: 70,
+      state: 'open',
+      locked: false,
+      labels: [{ name: 'wocs' }, { name: 'level 1' }],
+      assignees: [{ login: 'alice' }]
+    };
+
+    const aliceAssignComment = {
+      id: 901,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatAssignmentMetadata({ assignee: 'alice', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
+    };
+
+    const aliceEvents = [
+      { event: 'assigned', created_at: baseAssignedAt.toISOString(), assignee: { login: 'alice' }, actor: { login: 'github-actions[bot]', type: 'Bot' } }
+    ];
+
+    const client = createMockClient({
+      openWocsIssues: [issue],
+      comments: new Map([[70, [aliceAssignComment]]]),
+      events: new Map([[70, aliceEvents]]),
+      pulls: []
+    });
+
+    const now1 = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary1 = await scanAndExpireAssignments({ client, options: { now: now1 } });
+
+    assert.equal(summary1.expired, 1);
+    assert.equal(client.state.removedAssignees.length, 1);
+    assert.equal(client.state.removedAssignees[0].assignees[0], 'alice');
+
+    // Verify Alice's notification comment contains assignment-specific marker
+    const aliceNotif = client.state.postedComments.find(c => c.body.includes('assignee=alice'));
+    assert.ok(aliceNotif);
+
+    // Round 2: Bob later claims issue #70 at a new timestamp
+    const bobAssignedAt = new Date('2026-12-01T10:00:00.000Z');
+    const bobExpiresAt = new Date(bobAssignedAt.getTime() + ASSIGNMENT_PR_WINDOW_MS);
+
+    // Update issue assignees to Bob
+    client.state.issueStore.get(70).assignees = [{ login: 'bob' }];
+    client.state.openWocsIssues = [client.state.issueStore.get(70)];
+    const bobAssignComment = {
+      id: 902,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatAssignmentMetadata({ assignee: 'bob', assignedAt: bobAssignedAt, expiresAt: bobExpiresAt })
+    };
+    client.state.comments.get(70).push(bobAssignComment);
+    client.state.events.get(70).push({
+      event: 'assigned',
+      created_at: bobAssignedAt.toISOString(),
+      assignee: { login: 'bob' },
+      actor: { login: 'github-actions[bot]', type: 'Bot' }
+    });
+
+    // Check Bob's expiry at bobExpiresAt + 1 hour
+    const now2 = new Date(bobExpiresAt.getTime() + 3600000);
+    const summary2 = await scanAndExpireAssignments({ client, options: { now: now2 } });
+
+    assert.equal(summary2.expired, 1);
+    assert.equal(client.state.removedAssignees.length, 2);
+    assert.equal(client.state.removedAssignees[1].assignees[0], 'bob');
+
+    // Bob receives his own distinct notification comment!
+    const bobNotif = client.state.postedComments.find(c => c.body.includes('assignee=bob'));
+    assert.ok(bobNotif);
+
+    // Subsequent scan duplicates neither notification
+    const summary3 = await scanAndExpireAssignments({ client, options: { now: now2 } });
+    assert.equal(summary3.expired, 0);
+  });
+
+  // 32. Forged notification marker from ordinary user does not suppress real notification
+  test('32. Forged notification marker from ordinary user does not suppress real notification', async () => {
+    const setup = makeExpiredSetup();
+    // Malicious user posts a comment containing the expired marker to prevent unassignment notification
+    const forgedNotification = {
+      id: 999,
+      user: { login: 'malicious-attacker', type: 'User' },
+      body: `<!-- wocs-assignment-expired:v1\nissue=50\nassignee=contributorA\nassigned_at=${baseAssignedAt.toISOString()}\nexpires_at=${baseExpiresAt.toISOString()}\n-->\nUser forged marker.`
+    };
+    setup.comments.get(50).push(forgedNotification);
+
+    const client = createMockClient(setup);
+    const now = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 1);
+    // Real notification was posted despite user's forged comment
+    const realNotif = client.state.postedComments.find(c => c.body.includes('assignee=contributorA'));
+    assert.ok(realNotif);
+  });
+
+  // 33. Reconciles genuine automated assignment whose confirmation step failed (via intent record)
+  test('33. Reconciles genuine automated assignment whose confirmation step failed (via intent record)', async () => {
+    const issue = {
+      number: 80,
+      state: 'open',
+      locked: false,
+      labels: [{ name: 'wocs' }, { name: 'level 1' }],
+      assignees: [{ login: 'reconciledUser' }]
+    };
+
+    // Only assignment-intent record exists (confirmation comment failed to publish)
+    const intentComment = {
+      id: 1001,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatAssignmentIntentMetadata({ issueNumber: 80, assignee: 'reconciledUser', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
+    };
+
+    const events = [
+      { event: 'assigned', created_at: baseAssignedAt.toISOString(), assignee: { login: 'reconciledUser' }, actor: { login: 'github-actions[bot]', type: 'Bot' } }
+    ];
+
+    const client = createMockClient({
+      openWocsIssues: [issue],
+      comments: new Map([[80, [intentComment]]]),
+      events: new Map([[80, events]]),
+      pulls: []
+    });
+
+    const now = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    // Expiry scanner reconciled the assignment via the intent record!
+    assert.equal(summary.expired, 1);
+    assert.equal(client.state.removedAssignees.length, 1);
+    assert.equal(client.state.removedAssignees[0].assignees[0], 'reconciledUser');
   });
 });

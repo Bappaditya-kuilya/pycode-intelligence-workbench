@@ -34,11 +34,13 @@ To streamline contributor onboarding while preserving fair access to tasks, this
    - The issue has **exactly one** approved difficulty level label (`level 1`, `level 2`, or `level 3`).
    - The issue has no current assignee.
 4. **Wait for Formal Confirmation:** **Do not start coding before assignment confirmation.** You are not authorized to begin work until the automation bot replies with a confirmation comment confirming that your issue claim has been approved. Pull requests submitted without an active assignment will not be reviewed.
-5. **Six-Day PR Submission Deadline & Automatic Expiry:**
+5. **Six-Day PR Submission Deadline & Scheduled Automatic Expiry:**
    - When assigned via automated `/claim` or `/assign`, you receive **six days (exactly 144 hours)** from the moment of assignment confirmation to submit a qualifying pull request linked to the issue.
+   - The automated assignment expiry scanner executes on an **hourly schedule**. An eligible assignment is released during the next successful hourly scan following the 144-hour deadline, subject to GitHub Actions runner availability and rigorous issue-event verification. (Hourly automation does not guarantee unassignment at the exact second of expiration).
    - A qualifying PR must be authored by the assigned contributor, explicitly reference the issue (e.g. `Closes #123`), and be created at or before the 144-hour deadline. Timely submission protects your assignment, even if the PR is in draft or pending review.
-   - If no qualifying pull request is submitted within 144 hours, the automation bot will automatically release your assignment and post an expiry notification so another contributor can work on the issue.
-   - **Manual Maintainer Assignments:** Assignments made directly by repository maintainers are not subject to automated expiry.
+   - If no qualifying pull request is submitted within the 144-hour window, the automation bot automatically releases your assignment and posts an assignment-specific expiry notification so another contributor can work on the issue.
+   - **Manual Maintainer Assignments & Voluntary Unclaims:** Assignments made directly by repository maintainers or voluntary releases via `/unclaim` are not subject to automated expiry and are never misreported as expiry.
+   - **Fail-Safe Operation:** If assignment history, event actors, or PR protection cannot be definitively verified, the scanner aborts unassignment safely.
 6. **Releasing an Issue (`/unclaim`):** If you are unable to complete an assigned issue within the six-day deadline, comment `/unclaim` on the issue to release it for other contributors. Only the currently assigned contributor or a repository maintainer can release an assignment.
 7. **Official WhatsApp Contributor Coordination Group:**
    - All contributors are expected to join the official [Code Social WhatsApp Coordination Group](https://chat.whatsapp.com/GZC6R5GKCpWDbr8ozYPp5q?s=cl&p=a&iam=2) immediately upon assignment or PR submission for project coordination, announcements, and mentorship support.

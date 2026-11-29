@@ -7,7 +7,16 @@
 
 import { extractAllLinkedIssueNumbers } from './lib/command-parser.mjs';
 import * as templates from './lib/response-templates.mjs';
-import { MARKERS, parseAssignmentMetadata, isTrustedBotComment } from './lib/constants.mjs';
+import {
+  MARKERS,
+  TRUSTED_BOT_LOGIN,
+  parseAssignmentMetadata,
+  parseAssignmentIntentMetadata,
+  formatExpiryOperationMetadata,
+  parseExpiryOperationMetadata,
+  hasAssignmentExpiredNotification,
+  isTrustedBotComment
+} from './lib/constants.mjs';
 
 /**
  * Scans open WOCS issues and safely expires automated assignments exceeding the 6-day deadline
@@ -79,44 +88,66 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
       const assignees = (issue.assignees || []).map(a => a.login);
 
       // Case B: Unassigned issue (assignees.length === 0)
-      // Check for unassigned issues where unassignment succeeded earlier but posting notification failed (recovery retry)
+      // Safe Notification Recovery: ONLY retries an expiry notification when a trusted
+      // expiry operation record exists, the bot performed the unassignment, and no qualifying PR exists.
       if (assignees.length === 0) {
         try {
           const comments = await client.listIssueComments(issueNumber);
-          const alreadyNotified = comments.some(
-            c => isTrustedBotComment(c) && c.body?.includes(MARKERS.ASSIGNMENT_EXPIRED)
-          );
-          if (alreadyNotified) {
-            continue;
-          }
 
-          // Check if voluntary unclaim occurred
-          const wasUnclaimed = comments.some(
-            c => c.body?.includes('You have unclaimed this issue') || c.body?.includes('/unclaim')
-          );
-          if (wasUnclaimed) {
-            continue;
-          }
-
-          // Check for bot automated assignment records
+          // Find trusted bot automated assignment records or intent records
           const botRecords = [];
           for (const comment of comments) {
             if (isTrustedBotComment(comment)) {
               const meta = parseAssignmentMetadata(comment.body);
-              if (meta) botRecords.push(meta);
+              if (meta) {
+                botRecords.push(meta);
+                continue;
+              }
+              const intent = parseAssignmentIntentMetadata(comment.body);
+              if (intent) {
+                botRecords.push(intent);
+              }
             }
           }
           if (botRecords.length === 0) {
             continue;
           }
+
           botRecords.sort((a, b) => b.assignedAt.getTime() - a.assignedAt.getTime());
           const latestBotRecord = botRecords[0];
 
+          // Condition 1: Must be past deadline
           if (now.getTime() < latestBotRecord.expiresAt.getTime()) {
             continue;
           }
 
-          // Verify with issue events that this contributor was assigned and then unassigned
+          // Condition 2: Must NOT have already been notified for this exact assignment
+          const alreadyNotified = hasAssignmentExpiredNotification(comments, {
+            issueNumber,
+            assignee: latestBotRecord.assignee,
+            assignedAt: latestBotRecord.assignedAt
+          });
+          if (alreadyNotified) {
+            continue;
+          }
+
+          // Condition 3: A trusted expiry operation record MUST exist for that exact assignment
+          const opRecord = comments.find(c => {
+            if (!isTrustedBotComment(c)) return false;
+            const op = parseExpiryOperationMetadata(c.body);
+            return (
+              op &&
+              op.assignee === latestBotRecord.assignee &&
+              Math.abs(op.assignedAt.getTime() - latestBotRecord.assignedAt.getTime()) < 2000
+            );
+          });
+          if (!opRecord) {
+            // No trusted expiry operation record exists -> was manual unassignment or voluntary unclaim!
+            // Do NOT post expiry notification!
+            continue;
+          }
+
+          // Condition 4: Retrieve and verify GitHub REST issue events
           let events;
           try {
             events = await client.listIssueEvents(issueNumber);
@@ -125,26 +156,57 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
             continue;
           }
 
+          // Condition 5: The original assignment event matches the recorded assignee and timestamp
           const assignedEvents = events.filter(e => e.event === 'assigned' && e.assignee?.login === latestBotRecord.assignee);
-          const unassignedEvents = events.filter(e => e.event === 'unassigned' && e.assignee?.login === latestBotRecord.assignee);
-          if (assignedEvents.length === 0 || unassignedEvents.length === 0) {
+          if (assignedEvents.length === 0) {
+            summary.errors.push(`Issue #${issueNumber}: Recovery skipped - no matching assignment event found`);
             continue;
           }
-
           assignedEvents.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
           const lastAssignedEvent = assignedEvents[assignedEvents.length - 1];
           const lastAssignedTime = new Date(lastAssignedEvent.created_at).getTime();
 
-          const unassignedAfter = unassignedEvents.some(u => new Date(u.created_at).getTime() >= lastAssignedTime);
-          if (!unassignedAfter) {
-            continue;
-          }
-
           if (Math.abs(lastAssignedTime - latestBotRecord.assignedAt.getTime()) > 120000) {
+            // Event timestamp differs significantly from assignment record
             continue;
           }
 
-          // Verify no qualifying PR existed
+          // Condition 6: The relevant unassignment event belongs to the trusted GitHub Actions bot identity
+          const unassignedEvents = events.filter(e => e.event === 'unassigned' && e.assignee?.login === latestBotRecord.assignee);
+          if (unassignedEvents.length === 0) {
+            continue;
+          }
+          unassignedEvents.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+          const lastUnassignedEvent = unassignedEvents[unassignedEvents.length - 1];
+          const lastUnassignedTime = new Date(lastUnassignedEvent.created_at).getTime();
+
+          // Unassignment must have happened at or after the assignment
+          if (lastUnassignedTime < lastAssignedTime) {
+            continue;
+          }
+
+          // Check event actor: must be trusted bot
+          const actorLogin = lastUnassignedEvent.actor?.login;
+          if (!actorLogin) {
+            summary.errors.push(`Issue #${issueNumber}: Recovery skipped - unassignment event missing actor information`);
+            continue;
+          }
+          const isBotActor = actorLogin === TRUSTED_BOT_LOGIN || (lastUnassignedEvent.actor?.type === 'Bot' && actorLogin.includes('github-actions'));
+          if (!isBotActor) {
+            // Unassigned by a human maintainer or contributor (e.g. manual unassignment or /unclaim)
+            // Even if an expiry op record was posted earlier, a human performed the unassignment -> do NOT report as bot expiry!
+            continue;
+          }
+
+          // Condition 7: No newer assignment superseded the original assignment
+          const allAssignedEvents = events.filter(e => e.event === 'assigned');
+          allAssignedEvents.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+          const absoluteLastAssigned = allAssignedEvents[allAssignedEvents.length - 1];
+          if (absoluteLastAssigned && absoluteLastAssigned !== lastAssignedEvent) {
+            continue;
+          }
+
+          // Condition 8: No qualifying PR was submitted within the deadline
           let allPrs;
           try {
             allPrs = await getRepositoryPullRequests();
@@ -160,13 +222,22 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
             return new Date(pr.created_at).getTime() <= latestBotRecord.expiresAt.getTime();
           });
 
-          if (!hasQualifyingPr) {
-            try {
-              await client.createComment(issueNumber, templates.assignmentExpired(latestBotRecord.assignee, issueNumber));
-              summary.expired++;
-            } catch (err) {
-              summary.errors.push(`Issue #${issueNumber}: Failed to post recovered expiry notification comment (${err.message})`);
-            }
+          if (hasQualifyingPr) {
+            continue;
+          }
+
+          // All recovery conditions verified! Publish the assignment-specific expiry notification
+          try {
+            await client.createComment(
+              issueNumber,
+              templates.assignmentExpired(latestBotRecord.assignee, issueNumber, {
+                assignedAt: latestBotRecord.assignedAt,
+                expiresAt: latestBotRecord.expiresAt
+              })
+            );
+            summary.expired++;
+          } catch (err) {
+            summary.errors.push(`Issue #${issueNumber}: Failed to post recovered expiry notification comment (${err.message})`);
           }
         } catch (recoverErr) {
           summary.errors.push(`Issue #${issueNumber}: Error during notification recovery check (${recoverErr.message})`);
@@ -193,6 +264,7 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
 
       // Collect all automated assignment metadata matching current assignee
       // ONLY accept metadata comments authored by the trusted GitHub Actions bot identity
+      // Also reconciles durable assignment intent records if confirmation publication failed
       const assignmentRecords = [];
       for (const comment of comments) {
         if (!isTrustedBotComment(comment)) {
@@ -201,6 +273,11 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
         const meta = parseAssignmentMetadata(comment.body);
         if (meta && meta.assignee === currentAssignee) {
           assignmentRecords.push(meta);
+          continue;
+        }
+        const intent = parseAssignmentIntentMetadata(comment.body);
+        if (intent && intent.assignee === currentAssignee) {
+          assignmentRecords.push(intent);
         }
       }
 
@@ -285,8 +362,8 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
         continue;
       }
 
-      // SAFE UNASSIGNMENT SEQUENCE
-      // 1. Re-fetch fresh issue state
+      // SAFE EXPIRY SEQUENCE (Steps 4-10)
+      // 4. Re-fetch fresh issue state
       let freshIssue;
       try {
         freshIssue = await client.getIssue(issueNumber);
@@ -295,13 +372,60 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
         continue;
       }
 
+      // 5. Confirm that it is still open, still has wocs label, and still has same sole assignee
       if (freshIssue.state !== 'open') continue;
       const freshLabels = (freshIssue.labels || []).map(l => (typeof l === 'string' ? l : l.name));
       if (!freshLabels.includes('wocs')) continue;
       const freshAssignees = (freshIssue.assignees || []).map(a => a.login);
       if (freshAssignees.length !== 1 || freshAssignees[0] !== currentAssignee) continue;
 
-      // 2. Remove assignee via GitHub API
+      // 6. Persist the trusted, assignment-specific expiry operation record
+      let freshComments = [];
+      try {
+        freshComments = await client.listIssueComments(issueNumber);
+      } catch (err) {
+        summary.errors.push(`Issue #${issueNumber}: Failed to list comments before expiry operation (${err.message})`);
+        continue;
+      }
+
+      const existingOpRecord = freshComments.find(c => {
+        if (!isTrustedBotComment(c)) return false;
+        const op = parseExpiryOperationMetadata(c.body);
+        return (
+          op &&
+          op.assignee === currentAssignee &&
+          Math.abs(op.assignedAt.getTime() - latestRecord.assignedAt.getTime()) < 2000
+        );
+      });
+
+      if (!existingOpRecord) {
+        const opBody = `${formatExpiryOperationMetadata({
+          issueNumber,
+          assignee: currentAssignee,
+          assignedAt: latestRecord.assignedAt,
+          expiresAt: latestRecord.expiresAt
+        })}\n<!-- wocs automated expiry operation initiated for @${currentAssignee} -->`;
+        try {
+          await client.createComment(issueNumber, opBody);
+        } catch (opErr) {
+          summary.errors.push(`Issue #${issueNumber}: Failed to persist expiry operation record (${opErr.message}). Unassignment aborted for safety.`);
+          continue; // If operation record cannot be persisted, do NOT unassign!
+        }
+      }
+
+      // 7. Re-fetch and verify issue state again before removal
+      let preRemovalIssue;
+      try {
+        preRemovalIssue = await client.getIssue(issueNumber);
+      } catch (err) {
+        summary.errors.push(`Issue #${issueNumber}: Failed to re-verify issue state before removal (${err.message})`);
+        continue;
+      }
+      if (preRemovalIssue.state !== 'open') continue;
+      const preRemovalAssignees = (preRemovalIssue.assignees || []).map(a => a.login);
+      if (preRemovalAssignees.length !== 1 || preRemovalAssignees[0] !== currentAssignee) continue;
+
+      // 8. Remove assignee via GitHub API
       try {
         await client.removeAssignees(issueNumber, [currentAssignee]);
       } catch (err) {
@@ -309,7 +433,7 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
         continue;
       }
 
-      // 3. Confirm contributor is no longer assigned
+      // 9. Confirm contributor is no longer assigned
       let verifiedIssue;
       try {
         verifiedIssue = await client.getIssue(issueNumber);
@@ -324,20 +448,29 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
         continue;
       }
 
-      // 4. Post expiry notification comment (idempotent, avoid duplicate comments)
-      let freshComments = [];
+      // 10. Post assignment-specific expiry notification comment
+      let postComments = [];
       try {
-        freshComments = await client.listIssueComments(issueNumber);
+        postComments = await client.listIssueComments(issueNumber);
       } catch {
-        freshComments = [];
+        postComments = [];
       }
 
-      const alreadyNotified = freshComments.some(
-        c => isTrustedBotComment(c) && c.body?.includes(MARKERS.ASSIGNMENT_EXPIRED)
-      );
+      const alreadyNotified = hasAssignmentExpiredNotification(postComments, {
+        issueNumber,
+        assignee: currentAssignee,
+        assignedAt: latestRecord.assignedAt
+      });
+
       if (!alreadyNotified) {
         try {
-          await client.createComment(issueNumber, templates.assignmentExpired(currentAssignee, issueNumber));
+          await client.createComment(
+            issueNumber,
+            templates.assignmentExpired(currentAssignee, issueNumber, {
+              assignedAt: latestRecord.assignedAt,
+              expiresAt: latestRecord.expiresAt
+            })
+          );
         } catch (err) {
           summary.errors.push(`Issue #${issueNumber}: Failed to post expiry notification comment (${err.message})`);
         }

@@ -221,8 +221,9 @@ describe('Issue Command Bot Tests', () => {
 
     assert.equal(result.handled, true);
     assert.equal(result.action, 'claim_approved');
-    assert.equal(client.state.comments.length, 1);
-    assert.match(client.state.comments[0].body, /claim has been successfully approved/i);
+    assert.equal(client.state.comments.length, 2);
+    assert.match(client.state.comments[0].body, /wocs-assignment-intent:v1/);
+    assert.match(client.state.comments[1].body, /claim has been successfully approved/i);
     assert.deepEqual(client.state.issue.assignees, [{ login: 'newContributor' }]);
   });
 
@@ -233,7 +234,8 @@ describe('Issue Command Bot Tests', () => {
 
     assert.equal(result.handled, true);
     assert.equal(result.action, 'claim_approved');
-    assert.match(client.state.comments[0].body, /claim has been successfully approved/i);
+    assert.equal(client.state.comments.length, 2);
+    assert.match(client.state.comments[1].body, /claim has been successfully approved/i);
   });
 
   test('race condition: two contributors requesting same issue (loser rejected)', async () => {
@@ -243,7 +245,7 @@ describe('Issue Command Bot Tests', () => {
 
     assert.equal(result.handled, true);
     assert.equal(result.action, 'claim_lost_race');
-    assert.match(client.state.comments[0].body, /already been assigned to @competitorBob/i);
+    assert.match(client.state.comments[1].body, /already been assigned to @competitorBob/i);
   });
 
   test('already assigned issue rejects new claim', async () => {
@@ -346,7 +348,8 @@ describe('Issue Command Bot Tests', () => {
 
     assert.equal(result.handled, true);
     assert.equal(result.action, 'claim_approved');
-    const commentBody = client.state.comments[0].body;
+    assert.equal(client.state.comments.length, 2);
+    const commentBody = client.state.comments[1].body;
     assert.match(commentBody, /<!--\s*wocs-auto-assignment:v1/);
     assert.match(commentBody, /assignee=activeContributor/);
     assert.match(commentBody, /expires_at=/);
@@ -363,13 +366,19 @@ describe('Issue Command Bot Tests', () => {
 
     assert.equal(result.handled, true);
     assert.equal(result.action, 'claim_failed_api_error');
-    assert.match(client.state.comments[0].body, /assignment could not be completed via GitHub API/i);
+    assert.match(client.state.comments[1].body, /assignment could not be completed via GitHub API/i);
   });
 
   test('comment API failure after successful assignment rolls back untracked assignment and surfaces error', async () => {
     const client = createMockClient();
-    // Simulate failure during confirmation comment creation
-    client.createComment = async () => {
+    let commentCalls = 0;
+    // Allow intent comment to succeed, fail only on confirmation comment
+    client.createComment = async (issueNumber, body) => {
+      commentCalls++;
+      if (commentCalls === 1) {
+        client.state.comments.push({ issueNumber, body });
+        return { id: 1, body };
+      }
       throw new Error('GitHub API 500 createComment internal error');
     };
     const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
@@ -378,16 +387,101 @@ describe('Issue Command Bot Tests', () => {
       async () => {
         await handleIssueComment({ client, event });
       },
-      /Assignment confirmation comment failed to publish on issue #\d+/
+      /Assignment confirmation comment failed to publish on issue #\d+.*was safely rolled back and verified/
     );
 
     // Verify contributor was safely rolled back and is no longer assigned
     assert.deepEqual(client.state.issue.assignees, []);
   });
 
+  test('getIssue failure immediately after assignment rolls back assignment and surfaces error', async () => {
+    const client = createMockClient();
+    let getIssueCalls = 0;
+    const origGetIssue = client.getIssue.bind(client);
+    client.getIssue = async (num) => {
+      getIssueCalls++;
+      // Call 1: initial eligibility check (succeeds)
+      if (getIssueCalls === 1) {
+        return origGetIssue(num);
+      }
+      // Call 2: post-assignment verification fails
+      if (getIssueCalls === 2) {
+        throw new Error('ETIMEDOUT on post-assignment fetch');
+      }
+      // Subsequent calls (during rollback) succeed
+      return origGetIssue(num);
+    };
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /Post-assignment verification failed on issue #\d+.*was safely rolled back and verified/
+    );
+
+    // Verified rolled back
+    assert.deepEqual(client.state.issue.assignees, []);
+  });
+
+  test('rollback API failure clearly reports failure and that assignment may still be active', async () => {
+    const client = createMockClient();
+    let commentCalls = 0;
+    client.createComment = async (issueNumber, body) => {
+      commentCalls++;
+      if (commentCalls === 1) return { id: 1, body };
+      throw new Error('Confirmation API error');
+    };
+    // Simulate rollback removeAssignees failure
+    client.removeAssignees = async () => {
+      throw new Error('API removeAssignees 502 Bad Gateway');
+    };
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /Rollback failed or could not be verified.*may still be active on GitHub/
+    );
+
+    // Contributor remains assigned because removal failed
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'aliceContributor' }]);
+  });
+
+  test('rollback re-fetch failure clearly reports that assignment may still be active', async () => {
+    const client = createMockClient();
+    let commentCalls = 0;
+    client.createComment = async (issueNumber, body) => {
+      commentCalls++;
+      if (commentCalls === 1) return { id: 1, body };
+      throw new Error('Confirmation API error');
+    };
+    let getIssueCalls = 0;
+    const origGetIssue = client.getIssue.bind(client);
+    client.getIssue = async (num) => {
+      getIssueCalls++;
+      // Calls 1 (initial check) and 2 (post-assign verification) succeed
+      if (getIssueCalls <= 2) return origGetIssue(num);
+      // Call 3 (during rollback) fails
+      throw new Error('Service Unavailable on rollback re-fetch');
+    };
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /Rollback failed or could not be verified.*Failed to re-fetch issue.*may still be active on GitHub/
+    );
+  });
+
   test('comment API failure skips rollback if sole assignee changed to another contributor', async () => {
     const client = createMockClient();
-    client.createComment = async () => {
+    let commentCalls = 0;
+    client.createComment = async (issueNumber, body) => {
+      commentCalls++;
+      if (commentCalls === 1) return { id: 1, body };
       // Simulate that by the time rollback checks, another maintainer assigned bob
       client.state.issue.assignees = [{ login: 'bobMaintainer' }];
       throw new Error('Network timeout');
@@ -398,7 +492,7 @@ describe('Issue Command Bot Tests', () => {
       async () => {
         await handleIssueComment({ client, event });
       },
-      /Assignment confirmation comment failed to publish on issue #\d+/
+      /Rollback failed or could not be verified.*not the sole assignee.*may still be active on GitHub/
     );
 
     // Verify bob was not removed

@@ -65,10 +65,15 @@ Commands are parsed with strict token-level matching. Commands embedded in ordin
 - **Six-Day PR Submission Deadline & Assignment Marker:**
   - Upon successful assignment confirmation, the bot records a versioned machine-readable metadata marker (`<!-- wocs-auto-assignment:v1 assignee=... assigned_at=... expires_at=... -->`) in the confirmation comment.
   - The contributor receives **six days (exactly 144 hours)** from assignment to submit a qualifying pull request linked to the issue.
+  - The automated expiry scanner runs on an hourly cron schedule (`0 * * * *`). Assignments exceeding 144 hours without a qualifying PR are released on the next successful scan following the deadline, subject to GitHub Actions availability.
   - The confirmation includes a direct link to the official Code Social WhatsApp coordination group with instructions to join immediately.
 - **Cross-Issue & Single-Contributor Concurrency Guarantee:** Uses a single repository-wide GitHub Actions concurrency group (`group: issue-commands-${{ github.repository }}`) configured with `queue: max` and `cancel-in-progress: false`.
   - **Cross-Issue Protection:** Because the queue is serialized at the repository level rather than per-issue, simultaneous claims submitted by the same contributor on different issues cannot race or bypass the 3-active-WOCS-issue limit. The subsequent request is serialized until the earlier completes its assignment and updates GitHub state, ensuring the second request re-evaluates the fresh quota and is rejected once 3 active issues are reached.
   - **Shared Expiry Serialization:** The scheduled assignment expiry scanner (`issue-assignment-expiry.yml`) shares the exact same concurrency group, ensuring that expiry scanning and unassignment cannot race with `/claim`, `/assign`, or `/unclaim`.
+  - **Safe Expiry Verification & Failure Boundary:**
+    - Prior to unassigning, the scanner confirms the presence of trusted bot metadata, checks issue-event actors, checks for qualifying timely PRs, persists an assignment-specific expiry operation record, and re-verifies issue state.
+    - Manual maintainer assignments and voluntary contributor `/unclaim` actions are strictly exempted from automatic expiry.
+    - If event history, actors, or PR protection cannot be definitively established, the scanner fails safely without modifying assignees.
   - **Verification Flow:** The bot re-fetches the issue state, verifies that no assignee exists, queries the contributor's paginated active WOCS issue list across all pages (100 items per page, excluding PRs), executes the assignment API call, and verifies the final updated assignee list.
   - **Queue Ordering & Operational Characteristics:**
     - Bot-triggered issue commands sharing the concurrency group are serialized.
