@@ -256,6 +256,7 @@ External contributors, student developers, and open-source participants are welc
 - [System Architecture Overview](docs/architecture/system-overview.md)
 - [Phase 1B Metric Contracts & Specifications](docs/architecture/phase-1b-metrics.md)
 - [Phase 1C Frontend Metrics Integration](docs/architecture/phase-1c-frontend-integration.md)
+- [Static Analysis API Specification](docs/api/ANALYZE_API.md)
 - [Analysis History API Specification](docs/api/ANALYSIS_HISTORY_API.md)
 - [Testing Strategy & Evidence Guidelines](docs/development/testing.md)
 - [Maintainer Automation & Governance](docs/automation/MAINTAINER_AUTOMATION.md)

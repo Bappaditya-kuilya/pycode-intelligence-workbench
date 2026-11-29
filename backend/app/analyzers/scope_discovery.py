@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from typing import Literal, Optional, List, Set, Dict
 import ast
 
-from app.analyzers.function_index import FunctionIndex, FunctionInfo
+from app.analyzers.function_index import FunctionIndex, FunctionInfo, iter_compound_suites
 
 PublicScopeType = Literal[
     "module",
@@ -85,7 +85,12 @@ def discover_scopes(tree: ast.Module) -> List[ScopeDefinition]:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 func_info = node_to_func.get(stmt)
                 if func_info is None:
-                    continue
+                    # FunctionIndex walks the same suites (iter_compound_suites),
+                    # so a miss is an internal inconsistency, not a callable to
+                    # silently drop from the inventory.
+                    raise ValueError(
+                        f"Callable '{stmt.name}' at line {stmt.lineno} is missing from the function index"
+                    )
 
                 # Procedural scope type normalization:
                 # Callables declared directly within a class_body are 'method'.
@@ -131,23 +136,10 @@ def discover_scopes(tree: ast.Module) -> List[ScopeDefinition]:
                 # Lexical preorder: traverse class body with class_body as parent
                 _traverse_stmts(stmt.body, class_scope_id, "class_body")
 
-            elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
-                _traverse_stmts(stmt.body, current_scope_id, current_scope_type)
-                _traverse_stmts(stmt.orelse, current_scope_id, current_scope_type)
-
-            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-                _traverse_stmts(stmt.body, current_scope_id, current_scope_type)
-
-            elif isinstance(stmt, ast.Try):
-                _traverse_stmts(stmt.body, current_scope_id, current_scope_type)
-                for handler in stmt.handlers:
-                    _traverse_stmts(handler.body, current_scope_id, current_scope_type)
-                _traverse_stmts(stmt.orelse, current_scope_id, current_scope_type)
-                _traverse_stmts(stmt.finalbody, current_scope_id, current_scope_type)
-
-            elif isinstance(stmt, ast.Match):
-                for case in stmt.cases:
-                    _traverse_stmts(case.body, current_scope_id, current_scope_type)
+            else:
+                # if/loop/with/try/except*/match suites stay in the current scope
+                for suite in iter_compound_suites(stmt):
+                    _traverse_stmts(suite, current_scope_id, current_scope_type)
 
     _traverse_stmts(tree.body, "<module>", "module")
 

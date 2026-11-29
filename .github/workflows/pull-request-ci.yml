@@ -47,6 +47,87 @@ jobs:
         working-directory: backend
         run: uv run pytest tests/ -v
 
+  postgres-migration:
+    name: PostgreSQL Fresh Database Migration
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ${{ github.run_id }}
+          POSTGRES_DB: migration_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d migration_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql+psycopg://postgres:${{ github.run_id }}@localhost:5432/migration_test
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+
+      - name: Install backend dependencies (locked)
+        working-directory: backend
+        run: uv sync --locked
+
+      - name: Apply migrations to the empty PostgreSQL database
+        working-directory: backend
+        run: |
+          uv run alembic upgrade head
+          uv run alembic current
+
+      - name: Verify migrated PostgreSQL schema
+        working-directory: backend
+        run: |
+          uv run python - <<'PY'
+          import os
+          import psycopg
+
+          expected_tables = {
+              "users",
+              "projects",
+              "code_submissions",
+              "analysis_results",
+          }
+
+          database_url = os.environ["DATABASE_URL"].replace(
+              "postgresql+psycopg://", "postgresql://", 1
+          )
+
+          with psycopg.connect(database_url) as connection:
+              revision = connection.execute(
+                  "SELECT version_num FROM alembic_version"
+              ).fetchone()[0]
+              tables = {
+                  row[0]
+                  for row in connection.execute(
+                      """
+                      SELECT table_name
+                      FROM information_schema.tables
+                      WHERE table_schema = 'public'
+                      """
+                  ).fetchall()
+              }
+
+          assert revision == "c79742664bb5", revision
+          assert expected_tables <= tables, expected_tables - tables
+          print(f"Alembic revision: {revision}")
+          print(f"Verified application tables: {', '.join(sorted(expected_tables))}")
+          PY
+
   frontend-check:
     name: Frontend Validation (Lint, Typecheck, Build)
     runs-on: ubuntu-latest

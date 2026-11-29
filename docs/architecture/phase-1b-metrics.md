@@ -44,6 +44,15 @@ Scope discovery is deterministic and emits lexical preorder: parent scopes befor
 
 Downstream analyzers must join by canonical `scope_id`; they must not independently invent a competing scope inventory or reorder the canonical output.
 
+### Callables defined inside compound statements
+
+Compound statements do not open a new scope, so a `def`, `async def` or `class` inside one of their suites belongs to the enclosing module, function or class. The supported suites are `if`/`elif`/`else`, `for`/`async for`/`while` (including their `else`), `with`/`async with`, `try`/`except`/`except*`/`else`/`finally` and `match` cases. `FunctionIndex` and scope discovery walk the same suites through the shared `iter_compound_suites()` helper, so both list the same scopes.
+
+- **Identity and parent:** a callable in a suite gets the same qualified name it would have outside the suite, for example `outer.helper@<line>`. Its parent is the enclosing scope, and a `def` inside a suite of a class body is still a `method`. The line number keeps alternative definitions in different branches distinct.
+- **Separate scope:** its body is analysed as its own scope. Names it assigns are its own locals and never shadow names in the enclosing scope.
+- **`is_conditional`:** the call-graph function record sets `is_conditional: true` when the definition sits in such a suite, so it is bound only on some control-flow paths.
+- **Binding rules:** when the enclosing scope defines only one callable with that name, a call resolves to it, even from outside the branch, because no other target is possible. When the scope defines several same-named callables and at least one of them is conditional (for example `def helper` in both the `if` and the `else` branch), the call is reported as unresolved with the reason `ambiguous_candidates:<name>`. The analyzer does not pick one silently.
+
 ## 4. Structural AST metrics
 
 The structural analyzer measures source-AST properties per canonical scope, including statement counts, direct top-level statements, AST node count/depth, control-nesting depth and selected control/statement properties.

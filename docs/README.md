@@ -5,6 +5,7 @@ This directory contains version-controlled technical documentation. It is mainta
 ## Architecture
 
 - [System overview and request lifecycle](architecture/system-overview.md)
+- [Analyzer capabilities and supported Python patterns](architecture/analyzer-capabilities.md)
 - [Phase 1B metrics: contracts and integration status](architecture/phase-1b-metrics.md)
 - [Phase 1C frontend metrics integration](architecture/phase-1c-frontend-integration.md)
 
@@ -15,6 +16,7 @@ This directory contains version-controlled technical documentation. It is mainta
 
 ## API
 
+- [Static Analysis API](api/ANALYZE_API.md)
 - [Analysis History API](api/ANALYSIS_HISTORY_API.md)
 
 ## Root-level guides

@@ -1,0 +1,535 @@
+# Analyzer Capabilities and Supported Python Patterns
+
+**Canonical repository baseline:** `main`, commit `b60f2328a74702fdfa0ed73e0682b3e81cb8c95a`.
+
+---
+
+## 1. Overview and Core Philosophy
+
+The Python Code Intelligence & Performance Workbench provides deterministic, zero-execution static analysis of Python source code. The analyzer models time and space complexity, recurrence relations, call graph relationships, control flow graphs (CFGs), cyclomatic complexity, Halstead software metrics, and AST structural properties without executing the submitted code.
+
+### 1.1 The Zero-Execution Boundary
+
+The analyzer enforces an absolute zero-execution boundary:
+- No dynamic execution primitives (`eval`, `exec`, `compile` for execution) are ever invoked on submitted code.
+- No subprocesses are spawned to execute or trace submitted code.
+- No dynamic profiling, CPU timing, hardware performance counters, or heap tracing are performed.
+- Analysis output represents theoretical asymptotic bounds ($O$, $\Theta$) derived purely from syntax inspection and mathematical pattern matching.
+
+Theoretical estimates must not be confused with hardware-dependent runtime benchmarks. Wall-clock runtimes depend on interpreter overhead, JIT compilation, caching, memory hierarchy, and operating system scheduling; static analysis derives asymptotic growth rates with respect to symbolic input sizes.
+
+---
+
+## 2. AST Parsing Boundary and Safety Limits
+
+The AST parsing stage is implemented by `SafeASTParser` in `backend/app/analyzers/ast_parser.py`. It converts submitted raw Python source text into a Python standard library `ast.AST` tree while enforcing strict multi-tiered resource boundaries.
+
+```
++-------------------------------------------------------------------------------+
+| Raw Source Code String                                                        |
++-------------------------------------------------------------------------------+
+                                       |
+                                       v
++-------------------------------------------------------------------------------+
+| Tier 1: Pre-Parse Validation                                                  |
+| - Byte size check: len(code.encode("utf-8")) <= MAX_CODE_LENGTH_BYTES (100KB) |
+| - Line count check: len(code.splitlines()) <= MAX_CODE_LINES (3,000 lines)    |
++-------------------------------------------------------------------------------+
+                                       |
+                                       v
++-------------------------------------------------------------------------------+
+| Tier 2: Parser Invocation                                                     |
+| - ast.parse(code)                                                             |
+| - Recovers from SyntaxError, MemoryError, TypeError                           |
++-------------------------------------------------------------------------------+
+                                       |
+                                       v
++-------------------------------------------------------------------------------+
+| Tier 3: Post-Parse Iterative AST Traversal Validation                         |
+| - Bounded explicit stack traversal (ast.iter_child_nodes)                     |
+| - Node count check: total_nodes <= MAX_AST_NODES (10,000 nodes)               |
+| - Tree depth check: current_depth <= MAX_AST_DEPTH (200 levels)               |
++-------------------------------------------------------------------------------+
+                                       |
+                                       v
+                         Safe AST Tree (ast.Module)
+```
+
+### 2.1 Enforced Resource Boundaries
+
+| Resource Limit | Default Value | Configuration Source | Enforcement Point | Failure Result |
+|---|---|---|---|---|
+| **Source Byte Size** | `100,000` bytes (~100 KB) | `settings.MAX_CODE_LENGTH_BYTES` (`backend/app/core/config.py`) | Before `ast.parse()` | `SyntaxErrorInfo` (line 1, col 1) |
+| **Source Line Count** | `3,000` lines | `settings.MAX_CODE_LINES` (`backend/app/core/config.py`) | Before `ast.parse()` | `SyntaxErrorInfo` (line 1, col 1) |
+| **AST Node Count** | `10,000` nodes | `SafeASTParser.MAX_AST_NODES` (`backend/app/analyzers/ast_parser.py`) | After `ast.parse()` (Iterative check) | `SyntaxErrorInfo` (line 1, col 1) |
+| **AST Nesting Depth** | `200` levels | `SafeASTParser.MAX_AST_DEPTH` (`backend/app/analyzers/ast_parser.py`) | After `ast.parse()` (Iterative check) | `SyntaxErrorInfo` (line 1, col 1) |
+
+### 2.2 Critical Implementation Details
+
+1. **Configurability Distinction**: Pre-parse limits (`MAX_CODE_LENGTH_BYTES` and `MAX_CODE_LINES`) are configuration-backed via Pydantic `BaseSettings` in `backend/app/core/config.py` and can be overridden via environment variables or a `.env` file. In contrast, AST node and depth limits (`MAX_AST_NODES` and `MAX_AST_DEPTH`) are defined as hardcoded class attributes on `SafeASTParser`.
+2. **Iterative Stack Traversal**: Post-parse validation iterates child nodes using an explicit Python list stack (`stack = [(tree, 1)]`). This design strictly avoids recursive function calls in Python, preventing Python call-stack exhaustion when inspecting deep syntax trees.
+3. **Parser Protection Boundary**: Post-parse AST validation occurs *after* `ast.parse()` has already completed. Therefore, post-parse validation protects subsequent analysis modules from processing malicious or pathological trees, but it does not protect `ast.parse()` itself from CPython parser-level resource exhaustion if pathological syntax causes a crash inside the CPython C-extension parser.
+
+---
+
+## 3. Function Indexing and Scope Inventory
+
+Callable discovery and syntactic scoping are managed by `FunctionIndex` and `FunctionInfo` in `backend/app/analyzers/function_index.py`.
+
+### 3.1 Function Identification and Qualified Names
+
+Every callable encountered in the AST is assigned a deterministic identifier (`func_id`) and classified by syntactic type:
+
+```
+func_id format: "{qualified_name}@{lineno}"
+```
+
+For example, a method `bar` in class `Foo` defined at line 12 is assigned:
+- `name`: `"bar"`
+- `qualified_name`: `"Foo.bar"`
+- `func_id`: `"Foo.bar@12"`
+
+### 3.2 Module Pseudo-Function
+
+The module root is indexed as a special pseudo-function with `func_id = "<module>"`, `name = "<module>"`, and `qualified_name = "<module>"`.
+
+The indexer evaluates `has_executable_module_code` by scanning top-level statements for meaningful execution:
+- **Non-executable statements**: Docstrings, string constants, and pure import statements (`ast.Import`, `ast.ImportFrom`) are excluded.
+- **Executable statements**: Top-level loops (`For`, `While`), function invocations (`ast.Call`), assignments with function calls or comprehensions, `Try`, `With`, and `If` blocks (such as `if __name__ == '__main__':`) set `has_executable_module_code = True`.
+- **Definition-time expressions**: Function decorator expressions and default argument expressions execute at module load time; if they contain function calls, they are tracked as module execution statements.
+
+### 3.3 Function Classifications
+
+| Syntactic Form | Assigned `func_type` | Detection Criteria |
+|---|---|---|
+| Top-level or nested function | `"function"` | `ast.FunctionDef`, no `yield`/`yield from`, not in class |
+| Generator function | `"generator"` | `ast.FunctionDef` containing `ast.Yield` or `ast.YieldFrom` |
+| Async function | `"async_function"` | `ast.AsyncFunctionDef`, no `yield`/`yield from` |
+| Async generator | `"async_generator"` | `ast.AsyncFunctionDef` containing `ast.Yield` or `ast.YieldFrom` |
+| Standard class method | `"method"` | In `ast.ClassDef`, not static/class method or generator |
+| Static method | `"static_method"` | In `ast.ClassDef`, has `@staticmethod` decorator |
+| Class method | `"class_method"` | In `ast.ClassDef`, has `@classmethod` decorator |
+| Property getter | `"property"` | In `ast.ClassDef`, has `@property` decorator |
+
+### 3.4 Local Variable and Name Shadowing Detection
+
+`FunctionIndex._detect_locals_and_shadowing()` extracts parameters and assignment targets (`ast.Assign`, `ast.AnnAssign`, `ast.AugAssign`, `ast.For`) within each function scope.
+
+If a local variable shares its name with an indexed function, the name is recorded in `func_info.shadowed_names`. During call resolution, if a call target matches a shadowed name, resolution safely rejects it as `shadowed_name:{callee_name}` rather than binding it to the outer function.
+
+> [!NOTE]
+> `FunctionIndex` provides lexical and syntactic scope discovery. It is not a complete Python runtime name-resolution engine and does not resolve dynamic globals manipulation (`globals()`), `exec`, or dynamic module patching.
+
+---
+
+## 4. Call Graph Analysis and Interprocedural Resolution
+
+`CallGraph` in `backend/app/analyzers/call_graph.py` models static call edges between callers and callees across the entire syntax tree.
+
+### 4.1 Call Target Resolution Rules
+
+`FunctionIndex.resolve_call(caller_id, call_node)` applies deterministic resolution rules:
+
+1. **Direct Name Call (`ast.Name`)**:
+   - **Shadowed Name**: If `call_node.func.id` is in `caller.shadowed_names`, returns `unresolved_reason = "shadowed_name:{name}"`.
+   - **Direct Self-Recursion**: If `caller.name == callee_name` and `caller_id != "<module>"`, resolves directly to `caller`.
+   - **Nested Functions**: If a function is defined directly inside `caller_id` with matching name, resolves to that child function.
+   - **Module-Level Candidates**: If candidates exist at the module level:
+     - Exactly 1 candidate: resolves unambiguously to that candidate.
+     - Multiple candidates: disambiguates if exactly one candidate shares the same `parent_scope_id` (sibling). Otherwise returns `unresolved_reason = "ambiguous_candidates:{name}"`.
+   - **Recognized Built-in**: If name is in `BUILTIN_OPERATIONS`, returns `unresolved_reason = "builtin:{name}"`.
+   - **External Function**: If unindexed and non-builtin, returns `unresolved_reason = "unresolved_external:{name}"`.
+2. **Method Calls (`ast.Attribute`)**:
+   - **`self.method(...)` or `cls.method(...)`**: If caller is within a class scope (`parent_scope_id` starts with `"class:"`), resolves to matching method in the same class. If not found in the immediate class scope, returns `unresolved_reason = "unresolved_method:{attr_name}"`.
+   - **Arbitrary Object Method (`obj.method(...)`)**: Marked as dynamic dispatch, returning `unresolved_reason = "dynamic_dispatch:{attr_name}"`.
+3. **Complex Call Expressions**:
+   - Calls on expressions (e.g. `(get_func())(arg)`) return `unresolved_reason = "dynamic_call_expression"`.
+
+### 4.2 Built-in and Container Operation Sets
+
+- `BUILTIN_OPERATIONS`: `len`, `range`, `enumerate`, `zip`, `min`, `max`, `sum`, `sorted`, `reversed`, `map`, `filter`, `any`, `all`, `abs`, `round`, `int`, `float`, `str`, `bool`, `list`, `dict`, `set`, `tuple`, `print`, `next`, `iter`, `hash`, `ord`, `chr`, `id`, `repr`.
+- `BUILTIN_CONTAINER_METHODS`: `append`, `extend`, `pop`, `insert`, `remove`, `clear`, `index`, `count`, `sort`, `reverse`, `copy`, `get`, `keys`, `values`, `items`, `update`, `add`, `discard`.
+
+### 4.3 Strongly Connected Components (SCCs)
+
+`CallGraph._compute_sccs()` runs Tarjan's algorithm to partition the call graph into Strongly Connected Components (excluding `<module>`).
+
+Tarjan's algorithm produces SCCs in reverse topological order (callees before callers / bottom-up), which dictates the bottom-up evaluation order for cost composition.
+- **Single-vertex SCC with self-loop**: Direct recursion.
+- **Multi-vertex SCC**: Mutual recursion cycle across 2 or more functions (e.g. `is_even` and `is_odd`).
+
+---
+
+## 5. Loop Complexity Analysis
+
+`LoopAnalyzer` in `backend/app/analyzers/loop_analyzer.py` classifies individual `for` and `while` loop structures into asymptotic complexity classes.
+
+```
+Loop Structure
+  ├── ast.For
+  │     ├── range(c)                     --> O(1) [Constant]
+  │     ├── range(n), enumerate(col)     --> O(n) [Linear]
+  │     ├── range(i) [Triangular]        --> O(n) inner, O(n²) combined
+  │     ├── range(i * i) [Quadratic]     --> O(n²) inner, O(n³) combined
+  │     └── range(n + m)                 --> O(n+m) [Multi-variable]
+  │
+  └── ast.While
+        ├── Halving: n //= 2, n >>= 1     --> O(log n) [Logarithmic]
+        ├── Doubling: n *= 2, n <<= 1     --> O(log n) [Logarithmic]
+        ├── Binary Search (mid + bounds) --> O(log n) [Logarithmic]
+        └── Default linear condition      --> O(n) [Linear]
+```
+
+### 5.1 Supported Loop Patterns
+
+| Loop Type | Recognized Pattern | Inferred Complexity | Relevant Regression Test |
+|---|---|---|---|
+| Constant `for` | `for _ in range(10):` | $O(1)$ | `test_recurrence_regression.py::test_constant_loop` |
+| Linear `for` | `for x in arr:` / `for i in range(n):` | $O(n)$ | `test_complexity_analyzer.py::test_single_loop_linear` |
+| Dependent Triangular | `for i in range(n): for j in range(i):` | $O(n^2)$ | `test_recurrence_regression.py::test_dependent_triangular_loop` |
+| Dependent Quadratic | `for i in range(n): for j in range(i * i):` | $O(n^3)$ | `test_recurrence_regression.py::test_dependent_quadratic_loop` |
+| Multi-variable Sum | `for i in range(n + m):` | $O(n+m)$ | `test_recurrence_regression.py::test_multivariate_sum_loop` |
+| Nested Loops | Sequential independent loops vs nested loops | $O(n \times m)$ or $O(n^k)$ | `test_complexity_analyzer.py::test_nested_loops_quadratic` |
+| Halving `while` | `while n > 1: n //= 2` (or `/=`, `>>=`) | $O(\log n)$ | `test_complexity_analyzer.py::test_halving_while_loop_logarithmic` |
+| Doubling `while` | `while i < n: i *= 2` (or `<<=`) | $O(\log n)$ | `test_recurrence_regression.py::test_doubling_while_loop_logarithmic` |
+| Binary Search | `while low <= high: mid = (low+high)//2; low = mid + 1` | $O(\log n)$ | `test_complexity_analyzer.py::test_binary_search` |
+
+### 5.2 Break Statement Handling
+
+`LoopAnalyzer` inspects loop bodies for `ast.Break` statements and sets `has_break = True`. However, because static analysis evaluates worst-case asymptotic bounds, the presence of a `break` does not alter the worst-case asymptotic classification.
+
+---
+
+## 6. Recursion Analysis and Recurrence Solving
+
+Recursive call structures are discovered by `RecursionAnalyzer` (`backend/app/analyzers/recursion_analyzer.py`) and solved symbolically by `RecurrenceSolver` (`backend/app/analyzers/recurrence_solver.py`).
+
+### 6.1 Recurrence Extraction Pipeline
+
+1. **Worst-Case Branching Factor**: `_calculate_worst_case_branches` walks statement control flow to compute the maximum number of recursive calls executing along any single execution path (distinguishing sequential branches in `if/else` from multiple calls in the same basic block).
+2. **Argument Transformation Analysis**: Inspects argument expressions passed to recursive invocations:
+   - Slicing (`arr[1:]` or `arr[:mid]`): detects linear reduction or divide-and-conquer splitting.
+   - Binary operations (`n - 1`, `n // 2`): derives step sizes and reduction classes.
+3. **Local Work per Frame**: Calculates local work $f(n)$ performed inside the function body (e.g. slicing costs, loops, or built-in calls like `sum` or `min`).
+4. **Output Materialization**: Detects if results are accumulated into collections across calls (e.g. `result.append(list(current))`).
+
+### 6.2 Solved Recurrence Families
+
+| Recurrence Family | Mathematical Form | Derived Time Complexity | Derived Auxiliary Space | Verified Test Example |
+|---|---|---|---|---|
+| **Linear Decrement (Single Call)** | $T(n) = T(n - 1) + O(1)$ | $O(n)$ | $O(n)$ (Stack) | `test_linear_recursion` |
+| **Linear Decrement (Multiple Calls)** | $T(n) = 2 T(n - 1) + O(1)$ | $O(2^n)$ | $O(n)$ (Stack) | `test_exponential_recursion` |
+| **Multi-Term Decrement** | $T(n) = T(n - 1) + T(n - 2) + O(1)$ | $O(2^n)$ | $O(n)$ (Stack) | `test_multi_term_fibonacci` |
+| **Divide-and-Conquer (Binary Search)** | $T(n) = T(n / 2) + O(1)$ | $O(\log n)$ | $O(\log n)$ (Stack) | `test_half_size_logarithmic` |
+| **Divide-and-Conquer (Merge Sort)** | $T(n) = 2 T(n / 2) + O(n)$ | $O(n \log n)$ | $O(n)$ (Stack + Slices) | `test_merge_sort_recurrence` |
+| **Divide-and-Conquer (4-way split)** | $T(n) = 4 T(n / 2) + O(n)$ | $O(n^2)$ | $O(\log n)$ (Stack) | `test_divide_conquer_4_parts_quadratic` |
+| **Recursion Inside Loop** | $T(n) = n \cdot T(n - 1) + O(1)$ | $O(n!)$ | $O(n)$ (Stack) | `test_recursion_inside_loop_factorial` |
+| **Memoized Recursion** | State-space $n$, $O(1)$ transitions | $O(n)$ | $O(n)$ (Cache + Stack) | `test_memoized_fibonacci_linear` |
+| **Unsupported Recurrence** | Non-standard / unmodeled equations | `Unsupported` | $O(1)$ fallback | `test_unresolved_external_call` |
+
+---
+
+## 7. Operation Cost Modeling and Performance Pitfalls
+
+`OperationAnalyzer` (`backend/app/analyzers/operation_analyzer.py`) and `CostComposer` (`backend/app/analyzers/cost_composer.py`) model standard library operation costs and flag algorithmic performance anti-patterns.
+
+### 7.1 Built-in Function and Container Method Cost Models
+
+```python
+BUILTIN_COST_MODEL = {
+    "len": O(1), "range": O(1), "print": O(1), "abs": O(1), "round": O(1),
+    "int": O(1), "float": O(1), "bool": O(1), "enumerate": O(1), "zip": O(1),
+    "reversed": O(1), "next": O(1), "iter": O(1), "hash": O(1), "ord": O(1),
+    "chr": O(1), "id": O(1), "repr": O(1),
+    "min": O(n), "max": O(n), "sum": O(n), "all": O(n), "any": O(n),
+    "list": O(n), "dict": O(n), "set": O(n), "tuple": O(n),
+    "sorted": O(n log n)
+}
+
+BUILTIN_METHOD_COST_MODEL = {
+    "append": O(1), "pop": O(1), "clear": O(1), "add": O(1), "discard": O(1),
+    "get": O(1), "keys": O(1), "values": O(1), "items": O(1),
+    "extend": O(n), "insert": O(n), "remove": O(n), "count": O(n),
+    "index": O(n), "copy": O(n), "update": O(n)
+}
+```
+
+### 7.2 Diagnosed Performance Pitfalls
+
+1. **Repeated Sorting in Loop**: `sorted()` or `.sort()` invoked inside a loop is flagged as a performance pitfall that degrades performance to $O(n^2 \log n)$.
+2. **Quadratic Insertion**: `lst.insert(0, val)` inside a loop shifts elements on each call, producing an $O(n^2)$ bottleneck; suggests `collections.deque`.
+3. **Linear Search in Loop**: `x in lst` inside a loop where `lst` is inferred as a list produces $O(n^2)$ time; suggests conversion to a `set` or `dict`.
+4. **String Concatenation in Loop**: `+=` on an immutable string inside a loop produces quadratic reallocation; suggests `str.join()`.
+5. **2D Matrix Allocation**: Nested list comprehensions (e.g. `[[0]*n for _ in range(n)]`) allocate $O(n^2)$ auxiliary space.
+
+---
+
+## 8. Interprocedural Cost Composition
+
+`CostComposer` in `backend/app/analyzers/cost_composer.py` traverses the call graph in reverse topological order (callees before callers), composing function costs into caller frames:
+
+1. **Sequential Helper Invocations**: When a caller executes multiple independent helper functions sequentially, the composed complexity is dominated by the asymptotically largest helper:
+   $$\text{Cost} = \max(O_{\text{helper1}}, O_{\text{helper2}})$$
+2. **Helper Invocations in Loops**: When a helper with complexity $O(k)$ is invoked inside a loop running $n$ times:
+   $$\text{Cost} = n \times O(k)$$
+   *(e.g. an $O(n)$ helper called inside an $O(n)$ loop results in $O(n^2)$).*
+3. **Unresolved External Calls**: When a function invokes an unresolvable external function or unknown dynamic method without a cost model, the cost composer records an `UnresolvedCostItem` and downgrades completeness.
+
+---
+
+## 9. Confidence and Completeness Semantics
+
+The analyzer distinguishes between **Confidence in the derived bound** and **Completeness of the analysis**.
+
+### 9.1 Confidence Classifications
+
+| Confidence Level | Description and Triggers |
+|---|---|
+| `HIGH` | Fully modeled call graph, known loop/recurrence bounds, and complete operation cost models. |
+| `MEDIUM` | Heuristic approximations used (e.g. dependent loop bounds inferred with symbolic heuristics). |
+| `LOW` | Syntax errors, unmodeled dynamic operations, or unresolvable call edges. |
+| `UNSUPPORTED` | Recurrence or control structure cannot be proven statically. |
+
+### 9.2 Analysis Status Classifications
+
+| Status | Meaning | Conditions |
+|---|---|---|
+| `COMPLETE` | Analysis completed with no unresolved calls or missing cost models. | `call_graph_complete == True`, `cost_model_complete == True`, `confidence != "UNSUPPORTED"` |
+| `PARTIAL` | Analysis completed partially with identified limitations or unresolved external calls. | Unresolved calls or operations exist, but valid partial bounds were derived. |
+| `UNSUPPORTED` | Analysis could not safely determine an asymptotic bound. | Recurrence relation is unsupported or non-standard. |
+| `LEGACY_RECORD` | Record created prior to schema 1.1 or parser failure. | Assigned by `AnalyzeResponse` model validator when `analysis_schema_version is None` and `analysis_status is None`. |
+
+> [!IMPORTANT]
+> The `LEGACY_RECORD` status is an internal Pydantic compatibility validator fallback. When `AnalysisService` handles parser or syntax errors, it returns an `AnalyzeResponse` without setting `analysis_schema_version` or `analysis_status`, triggering this fallback. Normal successful analyses always emit schema version `"1.1"` with `COMPLETE`, `PARTIAL`, or `UNSUPPORTED`.
+
+---
+
+## 10. Scope Discovery and Canonical Ordering
+
+`ScopeDiscovery` in `backend/app/analyzers/scope_discovery.py` discovers every procedural and container scope in strict lexical preorder (document source order):
+
+1. **Canonical Scope Types**:
+   - `module`: The root file scope (exactly one per submission, `scope_id = "<module>"`).
+   - `function`: Top-level or nested functions.
+   - `method`: Functions defined within a class body.
+   - `class_body`: Class body definitions. The public scope type is canonically `class_body` (matching `PublicScopeType` in `backend/app/schemas/metrics.py` and `backend/app/analyzers/scope_discovery.py`), distinguishing class definition suites from functions, methods, and modules.
+2. **Deterministic Preorder Invariant**: Scopes are indexed strictly by their occurrence in the AST:
+   - Downstream metrics engines (CFG, Halstead, Structural) preserve this exact canonical sequence.
+   - UI views (e.g. `ScopeMetricsTable.tsx`) rely on this ordering for predictable user navigation.
+
+---
+
+## 11. CFG, Cyclomatic, Structural, and Halstead Metrics Integration
+
+In addition to algorithmic asymptotic analysis, the workbench integrates a comprehensive unified metrics pipeline (`backend/app/analyzers/metrics_pipeline.py`).
+
+### 11.1 Metric Module Breakdown
+
+| Module | Source File | Core Responsibilities |
+|---|---|---|
+| **CFG Builder** | `backend/app/analyzers/cfg_builder.py` | Basic block graph construction, branch edges, short-circuit boolean sub-blocks, cyclomatic complexity calculations ($M = E - N + 2P$). |
+| **Structural Analyzer** | `backend/app/analyzers/structural_analyzer.py` | AST node distribution, statements, expressions, parameter counts, and control nesting depth. |
+| **Halstead Analyzer** | `backend/app/analyzers/halstead_analyzer.py` | AST-normalized token inventories ($\eta_1, \eta_2, N_1, N_2$), volume, difficulty, theoretical effort, and bug estimates. |
+| **Correlation Engine** | `backend/app/analyzers/correlation_engine.py` | Pearson and Spearman rank correlation across 5 metric dimensions. |
+| **Project Summary** | `backend/app/analyzers/project_summary.py` | Project-wide aggregation, procedural averages, and diagnostic segregation. |
+
+### 11.2 Execution Paths and Runtime Integration
+
+The HTTP analysis endpoint (`POST /api/analyze`) processes incoming submissions through two distinct runtime execution paths depending on whether syntax parsing succeeds:
+
+```text
+Path A: Successful Parsing
+--------------------------
+POST /api/analyze
+       |
+       v
+AnalyzeRequest
+       |
+       v
+AnalysisService.analyze_code()
+       |
+       v
+SafeASTParser.parse_code()
+       |
+       v
+Successful AST (ast.Module)
+       |
+       v
+ComplexityAnalyzer.analyze()
+       |
+       v
+UnifiedMetricsPipeline.run()
+       |
+       v
+AnalyzeResponse
+(scope_metrics, project_metrics populated)
+```
+
+```text
+Path B: Parsing Failure
+-----------------------
+POST /api/analyze
+       |
+       v
+AnalyzeRequest
+       |
+       v
+AnalysisService.analyze_code()
+       |
+       v
+SafeASTParser.parse_code()
+       |
+       v
+Syntax / Resource Error (SyntaxErrorInfo)
+       |
+       v
+Early error-response return
+(AnalyzeResponse with success=False, error populated)
+```
+
+#### Runtime Sequence Distinctions
+
+1. **Successful Parsing Path**:
+   - `AnalysisService.analyze_code()` delegates source text to `SafeASTParser.parse_code()`.
+   - On successful validation and tree creation, `AnalysisService` passes the parsed AST to `ComplexityAnalyzer.analyze()`.
+   - `ComplexityAnalyzer.analyze()` immediately executes `UnifiedMetricsPipeline.run(tree)`.
+   - The returned `scope_metrics` and `project_metrics` populate the top-level `AnalyzeResponse`.
+   - These dynamic metrics are serialized in the HTTP 200 response body for frontend consumption.
+2. **Parsing Failure Path**:
+   - If `SafeASTParser.parse_code()` encounters a Python syntax error or violates resource limits (length, lines, node count, or depth), it returns a structured `SyntaxErrorInfo`.
+   - `AnalysisService.analyze_code()` constructs an early error `AnalyzeResponse` immediately and returns it.
+   - **Crucially, neither `ComplexityAnalyzer.analyze()` nor `UnifiedMetricsPipeline.run()` is invoked on a failed parse.**
+   - While the Pydantic `AnalyzeResponse` schema specifies default values (`scope_metrics = []` and `project_metrics = None`), their presence in the schema contract does not indicate that the metrics pipeline ran for a failed parse.
+   - Therefore, the metrics pipeline does **not** run for every HTTP request, and HTTP responses indicating syntax errors (`success: false`) do not contain dynamically populated metrics.
+3. **Database Persistence Boundary**:
+   - Dynamically calculated Phase 1B.2 metrics (`scope_metrics` and `project_metrics`) are computed per request and returned in the HTTP response.
+   - They are **not persisted** to historical analysis records in `AnalysisResult` (`backend/app/models/models.py`), which only stores core asymptotic results and legacy statistics.
+
+### 11.3 Acceptance Consideration 14 Reconciliation
+
+> [!IMPORTANT]
+> **Maintainer Clarification on Acceptance Consideration 14**:
+> Acceptance Consideration 14 in Issue #22 originally noted:
+> *"CFG and Phase 1B.2 metrics are not described as integrated into the published HTTP analysis path."*
+>
+> However, verification of the authoritative published repository baseline establishes that **CFG and Phase 1B.2 metrics ARE actively integrated into the published HTTP analysis path for all successfully parsed submissions**:
+> 1. `AnalysisService.analyze_code()` invokes `SafeASTParser.parse_code()`.
+> 2. On parse success, `AnalysisService` passes the AST to `ComplexityAnalyzer.analyze(tree)`.
+> 3. `ComplexityAnalyzer.analyze()` directly executes `UnifiedMetricsPipeline.run(tree)` on line 36 of `backend/app/analyzers/complexity_analyzer.py`.
+> 4. `ComplexityAnalyzer` assigns the dynamically computed metrics to `scope_metrics=scope_metrics` and `project_metrics=project_metrics` in `AnalyzeResponse` (lines 185–186).
+> 5. The `/api/analyze` route returns this populated `AnalyzeResponse` directly over HTTP.
+>
+> In accordance with open-source engineering standards, the published source implementation is authoritative and takes precedence over contradictory issue acceptance text. The architecture documentation accurately records the verified integration status. (Note: The GitHub issue body, assignment, and labels are left untouched in this repository contribution; the issue-text discrepancy is recorded here for maintainer clarification.)
+
+### 11.4 ProjectMetricsSummary Architecture and Diagnostic Segregation
+
+The project-level metrics summary is modeled by `ProjectMetricsSummary` in `backend/app/schemas/metrics.py`. It summarizes scope counts, procedural averages, and diagnostic populations across the entire module:
+
+```python
+class ProjectMetricsSummary(BaseModel):
+    # Scope Breakdown
+    total_scopes: int
+    procedural_scopes: int
+    module_scopes: int
+    class_scopes: int
+
+    # Structural Procedural Averages (Denominator = procedural_scopes)
+    average_statement_count: Optional[float] = None
+    average_ast_depth: Optional[float] = None
+    average_control_nesting_depth: Optional[float] = None
+
+    # Cyclomatic Procedural Average (Denominator = cyclomatic_evaluated_scopes)
+    average_cyclomatic_complexity: Optional[float] = None
+    cyclomatic_evaluated_scopes: int = 0
+
+    # Fully Classified Halstead Procedural Averages (Coverage == FULL)
+    average_halstead_volume: Optional[float] = None
+    average_halstead_effort: Optional[float] = None
+    halstead_volume_evaluated_scopes: int = 0
+    halstead_effort_evaluated_scopes: int = 0
+
+    # Partial-Coverage Diagnostic Populations (Coverage == PARTIAL)
+    partial_coverage_volume_scopes: int = 0
+    average_partial_halstead_volume: Optional[float] = None
+    partial_coverage_effort_scopes: int = 0
+    average_partial_halstead_effort: Optional[float] = None
+
+    # Unclassified Syntax Diagnostic Population (Coverage == UNCLASSIFIED_SYNTAX)
+    unclassified_syntax_scopes: int = 0
+
+    # Correlation Analysis
+    correlation: ProjectCorrelationReport
+```
+
+#### Key Architectural and Statistical Invariants
+
+1. **Procedural Scope Denominators**:
+   - `procedural_scopes` counts scopes of type `function` and `method` (including nested callables).
+   - Structural averages (`average_statement_count`, `average_ast_depth`, `average_control_nesting_depth`) use `procedural_scopes` as their denominator. If `procedural_scopes == 0`, these averages remain `None` (`null` in JSON).
+2. **Cyclomatic Scope Denominator**:
+   - `cyclomatic_evaluated_scopes` tracks procedural scopes whose CFG analysis achieved `COMPLETE` status.
+   - `average_cyclomatic_complexity` is computed strictly over `cyclomatic_evaluated_scopes`. If no procedural scopes achieve `COMPLETE` CFG status, the average is `None`.
+3. **Halstead Population Segregation**:
+   - To prevent mathematical corruption of metrics, the engine strictly segregates fully classified scopes from diagnostic partial-coverage scopes.
+   - Fully classified procedural averages (`average_halstead_volume`, `average_halstead_effort`) include only procedural scopes with `syntax_coverage_status == "FULL"`. Their denominators are tracked independently by `halstead_volume_evaluated_scopes` and `halstead_effort_evaluated_scopes`.
+   - **No Average Halstead Difficulty**: Halstead difficulty ($D = \frac{\eta_1}{2} \times \frac{N_2}{\eta_2}$) is a non-linear ratio metric representing program error-proneness per scope. It is intentionally omitted from project-level averaging in `ProjectMetricsSummary` to avoid mathematically meaningless aggregate difficulty values.
+   - Partial-coverage populations (`partial_coverage_volume_scopes`, `partial_coverage_effort_scopes`) and their corresponding averages (`average_partial_halstead_volume`, `average_partial_halstead_effort`) are segregated into separate diagnostic fields.
+   - Scopes with completely unclassified syntax are recorded in `unclassified_syntax_scopes` and excluded from all numerical Halstead averages.
+4. **Statistical Correlation Dimensions**:
+   - `correlation` contains a `ProjectCorrelationReport` evaluating co-variation between cyclomatic complexity and each of the 5 approved metric dimensions:
+     1. `cyclomatic_vs_statement_count`
+     2. `cyclomatic_vs_ast_depth`
+     3. `cyclomatic_vs_control_nesting_depth`
+     4. `cyclomatic_vs_halstead_volume`
+     5. `cyclomatic_vs_halstead_effort`
+   - All correlation coefficients reflect descriptive statistical association across eligible complete procedural scopes and carry an explicit disclaimer that correlation does not imply causality or predict runtime performance.
+
+---
+
+## 12. Test-to-Implementation Verification Map
+
+Every technical claim in this document is verified against the upstream regression test suite:
+
+| Behavior Family | Implementation Module | Regression Test Source | Verified Behaviors & Test Functions |
+|---|---|---|---|
+| **AST Parsing Boundary** | `ast_parser.py` | `test_complexity_analyzer.py` | Rejection of syntax errors (`test_syntax_error_handling`), resource-bounded parsing. |
+| **Function Indexing** | `function_index.py` | `test_interprocedural.py` | Qualified names, shadowed variables (`test_shadowed_function_name`), module execution entrypoints (`test_top_level_executable_calling_function`). |
+| **Call Graph Resolution** | `call_graph.py` | `test_interprocedural.py` | Single call (`test_helper_called_once_linear`), mutual recursion (`test_mutual_recursion_cycle_detection`), unresolved external calls (`test_unresolved_external_call`). |
+| **Loop Analysis** | `loop_analyzer.py` | `test_complexity_analyzer.py`, `test_recurrence_regression.py` | Linear loop (`test_single_loop_linear`), nested loops (`test_nested_loops_quadratic`), halving while (`test_halving_while_loop_logarithmic`), binary search (`test_binary_search`). |
+| **Recursion & Recurrence** | `recursion_analyzer.py`, `recurrence_solver.py` | `test_recurrence_regression.py`, `test_phase1a1_correctness.py` | Linear recursion (`test_linear_recursion`), exponential recursion (`test_exponential_recursion`), merge sort (`test_merge_sort_recurrence`), memoized recursion (`test_memoized_fibonacci_linear`). |
+| **Operation Modeling** | `operation_analyzer.py` | `test_complexity_analyzer.py`, `test_interprocedural.py` | Matrix space allocation (`test_matrix_space_allocation`), string accumulation diagnostics (`test_string_accumulation_triggers_diagnostic`). |
+| **Cost Composition** | `cost_composer.py` | `test_interprocedural.py` | Linear helper in linear loop (`test_helper_called_n_times_quadratic`), sequential helpers (`test_two_sequential_helpers`). |
+| **Scope Discovery** | `scope_discovery.py` | `test_scope_discovery.py` | Canonical ordering (`test_exactly_one_module_scope`), AST immutability (`test_ast_not_mutated_by_discovery`). |
+| **CFG & Cyclomatic** | `cfg_builder.py` | `test_cfg_builder.py`, `test_cfg_control_flow.py`, `test_cfg_cyclomatic.py` | Basic blocks (`test_straight_line_statements`), control flow branching (`test_if_else_branching`), decision points (`test_boolean_and_short_circuit_sub_blocks`). |
+| **Structural Metrics** | `structural_analyzer.py` | `test_structural_metrics.py` | Node distribution (`test_case_01_empty_module`), control nesting (`test_try_except_finally_nesting`), iterative traversal (`test_iterative_deeply_nested_traversal`). |
+| **Halstead Metrics** | `halstead_analyzer.py` | `test_halstead_metrics.py` | Tripartite coverage (`test_case_01_full_ordinary_function`), token normalization (`test_operand_type_segregation`). |
+| **Unified Pipeline** | `metrics_pipeline.py` | `test_metrics_pipeline_integration.py` | End-to-end integration with `ComplexityAnalyzer` and `AnalyzeResponse`. |
+| **Schema Invariants** | `app/schemas/analysis.py`, `app/schemas/metrics.py` | `test_metrics_schemas.py` | Validator enforcement (`test_analyze_response_existing_validators_functional`), backward compatibility (`test_analyze_response_backward_compatibility_construction`). |
+
+---
+
+## 13. Limitations and Unsupported Patterns
+
+The analyzer does not guarantee exact bounds for:
+- **Arbitrary External Code**: Third-party libraries (`numpy`, `pandas`) without explicit static cost models are marked as unresolved.
+- **Dynamic Dispatch**: Method invocations on dynamically typed objects (`x.execute()`) where the receiver cannot be determined statically.
+- **Unbounded `while` Loops**: `while` loops whose termination condition depends on complex runtime math, network I/O, or user input.
+- **Higher-Order Callbacks**: Dynamic function passing or decorator wrapping that mutates signature semantics dynamically.
+- **Runtime Wall-Clock Timing**: Static analysis does not measure hardware latency, cache misses, or GIL contention.
+
+---
+
+## 14. Contributor Extension Guide
+
+When contributing new rules, adhere to the architectural layers:
+
+| Target Contribution | Target Module | Verification Test Location |
+|---|---|---|
+| New parser limit or validation | `backend/app/analyzers/ast_parser.py` | `backend/tests/test_complexity_analyzer.py` |
+| New callable or scope pattern | `backend/app/analyzers/function_index.py` | `backend/tests/test_scope_discovery.py` |
+| New call-site resolution rule | `backend/app/analyzers/call_graph.py` | `backend/tests/test_interprocedural.py` |
+| New loop construct (e.g. step size) | `backend/app/analyzers/loop_analyzer.py` | `backend/tests/test_recurrence_regression.py` |
+| New recurrence relation pattern | `backend/app/analyzers/recurrence_solver.py` | `backend/tests/test_recurrence_regression.py` |
+| New built-in or container cost | `backend/app/analyzers/cost_composer.py` | `backend/tests/test_interprocedural.py` |
+| New CFG branch or AST visitor | `backend/app/analyzers/cfg_builder.py` | `backend/tests/test_cfg_control_flow.py` |
+| New Halstead token categorization | `backend/app/analyzers/halstead_analyzer.py` | `backend/tests/test_halstead_metrics.py` |

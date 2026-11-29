@@ -1,5 +1,52 @@
 import ast
-from typing import Dict, Any, List, Optional, Set, Tuple
+from typing import Dict, Any, Iterator, List, Optional, Set, Tuple
+
+# ``except*`` (ast.TryStar) only exists on Python 3.11+.
+_TRY_NODES: Tuple[type, ...] = (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
+
+
+def iter_compound_suites(stmt: ast.stmt) -> Iterator[List[ast.stmt]]:
+    """Yields the statement suites of a compound statement that stay in the same scope.
+
+    Definitions inside ``if``/``elif``/``else``, ``for``/``async for``/``while``
+    (including their ``else``), ``with``/``async with``, ``try``/``except``/
+    ``except*``/``else``/``finally`` and ``match``/``case`` bind names in the
+    enclosing function, class or module, so their callables belong to that
+    scope. Function and class bodies are not yielded: they open a new scope.
+
+    FunctionIndex and ScopeDiscovery both use this, so the two inventories
+    cannot drift apart.
+    """
+    if isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+        yield stmt.body
+        yield stmt.orelse
+    elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+        yield stmt.body
+    elif isinstance(stmt, _TRY_NODES):
+        yield stmt.body
+        for handler in stmt.handlers:
+            yield handler.body
+        yield stmt.orelse
+        yield stmt.finalbody
+    elif isinstance(stmt, ast.Match):
+        for case in stmt.cases:
+            yield case.body
+
+
+def iter_scope_nodes(statements: List[ast.stmt]) -> Iterator[ast.AST]:
+    """Walks ``statements`` like ``ast.walk`` but does not enter nested scopes.
+
+    Nested ``def``/``async def``/``class``/``lambda`` nodes are yielded
+    themselves, but their bodies are skipped because they belong to a
+    different scope.
+    """
+    stack: List[ast.AST] = list(reversed(statements))
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            continue
+        stack.extend(reversed(list(ast.iter_child_nodes(node))))
 
 
 class FunctionInfo:
@@ -24,6 +71,7 @@ class FunctionInfo:
         is_async: bool = False,
         is_async_generator: bool = False,
         has_unknown_decorator: bool = False,
+        is_conditional: bool = False,
     ):
         self.func_id = func_id
         self.name = name
@@ -42,6 +90,9 @@ class FunctionInfo:
         self.is_async = is_async
         self.is_async_generator = is_async_generator
         self.has_unknown_decorator = has_unknown_decorator
+        # True when the definition sits inside an if/loop/with/try/match suite,
+        # so whether (and which) binding exists depends on control flow.
+        self.is_conditional = is_conditional
         self.local_variables: Set[str] = set()
         self.shadowed_names: Set[str] = set()
         self.is_recursive: bool = False
@@ -62,6 +113,7 @@ class FunctionInfo:
             "is_async": self.is_async,
             "is_async_generator": self.is_async_generator,
             "has_unknown_decorator": self.has_unknown_decorator,
+            "is_conditional": self.is_conditional,
             "is_recursive": self.is_recursive,
         }
 
@@ -186,6 +238,7 @@ class FunctionIndex:
         parent_id: str,
         parent_qualname: str,
         parent_scope_type: str,
+        conditional: bool = False,
     ):
         SAFE_DECORATORS = {"staticmethod", "classmethod", "property", "cache", "lru_cache"}
 
@@ -263,6 +316,7 @@ class FunctionIndex:
                     is_async=is_async,
                     is_async_generator=is_async_generator,
                     has_unknown_decorator=has_unknown_dec,
+                    is_conditional=conditional,
                 )
                 self.functions[func_id] = func_info
 
@@ -285,6 +339,19 @@ class FunctionIndex:
                     parent_qualname=class_qualname,
                     parent_scope_type="class"
                 )
+
+            else:
+                # Compound statements do not open a new scope: callables defined
+                # in their suites belong to the current parent, but are bound
+                # only on some control-flow paths.
+                for suite in iter_compound_suites(stmt):
+                    self._index_scope(
+                        body=suite,
+                        parent_id=parent_id,
+                        parent_qualname=parent_qualname,
+                        parent_scope_type=parent_scope_type,
+                        conditional=True,
+                    )
 
     def _detect_locals_and_shadowing(self):
         """Walks each function body to discover local variable assignments and detect name shadowing."""
@@ -310,16 +377,14 @@ class FunctionIndex:
                 if p in known_function_names:
                     func_info.shadowed_names.add(p)
 
-            # Discover assigned variables within function body (not in nested defs)
-            for stmt in node.body:
-                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    continue
-                for child in ast.walk(stmt):
-                    if isinstance(child, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For)):
-                        for target in self._extract_assignment_targets(child):
-                            func_info.local_variables.add(target)
-                            if target in known_function_names:
-                                func_info.shadowed_names.add(target)
+            # Discover assigned variables within function body (not in nested
+            # defs, classes or lambdas, including those inside compound suites)
+            for child in iter_scope_nodes(node.body):
+                if isinstance(child, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For)):
+                    for target in self._extract_assignment_targets(child):
+                        func_info.local_variables.add(target)
+                        if target in known_function_names:
+                            func_info.shadowed_names.add(target)
 
     def _extract_assignment_targets(self, node: ast.AST) -> List[str]:
         targets: List[str] = []
@@ -359,9 +424,17 @@ class FunctionIndex:
                 return caller, None
 
             # Check for nested functions defined directly inside caller
-            for child_func in self.functions.values():
-                if child_func.parent_scope_id == caller_id and child_func.name == callee_name:
-                    return child_func, None
+            # (including inside its if/loop/with/try/match suites)
+            children = [
+                f for f in self.functions.values()
+                if f.parent_scope_id == caller_id and f.name == callee_name
+            ]
+            if len(children) > 1 and any(c.is_conditional for c in children):
+                # e.g. different definitions in the if and else branches: which
+                # one is bound depends on runtime control flow.
+                return None, f"ambiguous_candidates:{callee_name}"
+            if children:
+                return children[0], None
 
             # Look up in module level functions
             candidates = self.name_to_funcs.get(callee_name, [])

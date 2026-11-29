@@ -72,7 +72,7 @@ The application consists of a Next.js frontend, a FastAPI backend, static Python
 1. The browser submits Python source code to `POST /api/analyze`.
 2. FastAPI validates the request via `AnalyzeRequest` and invokes `AnalysisService.analyze_code()`.
 3. `AnalysisService` delegates to `SafeASTParser.parse_code()`.
-4. On a syntax or parser limit error, the service immediately returns an `AnalyzeResponse` with `success: false` and structured error details; no code execution or partial analysis occurs.
+4. On a syntax or parser limit error, the service immediately returns an `AnalyzeResponse` with `success: false` and structured error details; neither `ComplexityAnalyzer` nor `UnifiedMetricsPipeline` is invoked. While the response schema contains default values (`scope_metrics = []`, `project_metrics = null`), the metrics pipeline does not execute on parser failures.
 5. On parse success, `AnalysisService` passes the AST to `ComplexityAnalyzer.analyze()`.
 6. `ComplexityAnalyzer` executes `UnifiedMetricsPipeline.run(tree)` to discover canonical scopes, evaluate structural and Halstead metrics, construct procedural CFGs, calculate statistical correlations, and aggregate project-level metrics, populating `scope_metrics` and `project_metrics`.
 7. `ComplexityAnalyzer` also constructs a `FunctionIndex` and `CallGraph`, evaluates loops/recurrences/operations, composes interprocedural costs, and builds legacy structure and theoretical asymptotic growth data.
@@ -116,15 +116,19 @@ The request path uses the interprocedural and asymptotic analysis family:
 - `CostComposer`: Composes costs across loops, calls, and function hierarchies.
 - `StructureAnalyzer`: Produces legacy structural statistics and hierarchy nodes.
 
+For exhaustive analyzer capabilities, supported syntax patterns, safety boundary limits, and recurrence families, see [Analyzer Capabilities and Supported Python Patterns](analyzer-capabilities.md).
+
 ---
 
 ## 6. CFG and Phase 1B.2 Unified Metrics Integration
 
-In Unit 6 (`64adf3d256f04ff43796b933875887b2f34d3179`, merged via PR #26), `metrics_pipeline.py` was introduced as the unified coordinator and wired directly into `ComplexityAnalyzer.analyze()`.
+In Unit 6 (`64adf3d256f04ff43796b933875887b2f34d3179`, merged via PR #26), `metrics_pipeline.py` was introduced as the unified coordinator and wired directly into `ComplexityAnalyzer.analyze()`. The pipeline executes exclusively after successful AST parsing; submissions with syntax or parser limit errors bypass the metrics pipeline entirely.
 
-The `AnalyzeResponse` returned by `/api/analyze` dynamically populates:
+For successfully parsed submissions, the `AnalyzeResponse` returned by `/api/analyze` dynamically populates:
 - `scope_metrics`: Unified records binding cyclomatic, structural, and Halstead complexity per canonical scope in lexical preorder.
 - `project_metrics`: Project-wide summary aggregating procedural averages, diagnostic populations, and Pearson/Spearman correlations across the 5 approved dimensions.
+
+These dynamically calculated metrics are returned in HTTP responses but are not persisted to `AnalysisResult` in the relational database.
 
 For full metric specifications and mathematical formulas, see [Phase 1B Metrics: Contracts and Integration Status](phase-1b-metrics.md).
 
