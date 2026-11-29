@@ -42,9 +42,11 @@ function createMockClient(initialState = {}) {
     activeWocsIssues: initialState.activeWocsIssues || [],
     autoTrackActiveWocs: Boolean(initialState.autoTrackActiveWocs),
     comments: [],
+    events: initialState.events ? [...initialState.events] : [],
     labelsAdded: [],
     labelsRemoved: [],
     workflowDispatches: [],
+    now: initialState.now || null,
     dispatchWorkflowError: initialState.dispatchWorkflowError || null,
     listIssuesError: initialState.listIssuesError || null,
     addAssigneesError: initialState.addAssigneesError || null,
@@ -67,18 +69,41 @@ function createMockClient(initialState = {}) {
       return { ...state.issue, number: issueNumber };
     },
     async createComment(issueNumber, body) {
-      state.comments.push({ issueNumber, body });
-      return { id: state.comments.length, body };
+      const getNow = () => (typeof state.now === 'function' ? state.now() : (state.now ? new Date(state.now).toISOString() : new Date().toISOString()));
+      const commentObj = {
+        id: state.comments.length + 1,
+        issueNumber,
+        body,
+        created_at: getNow(),
+        user: { login: 'github-actions[bot]', type: 'Bot' }
+      };
+      state.comments.push(commentObj);
+      return commentObj;
     },
     async addAssignees(issueNumber, assignees) {
+      const getNow = () => (typeof state.now === 'function' ? state.now() : (state.now ? new Date(state.now).toISOString() : new Date().toISOString()));
       if (state.addAssigneesError) {
         throw new Error(state.addAssigneesError);
       }
       const target = state.issues.get(issueNumber) || state.issue;
       if (state.assigneesRaceWinner) {
         target.assignees = [{ login: state.assigneesRaceWinner }];
+        state.events.push({
+          event: 'assigned',
+          created_at: getNow(),
+          actor: { login: state.assigneesRaceWinner, type: 'User' },
+          assignee: { login: state.assigneesRaceWinner }
+        });
       } else {
         target.assignees = assignees.map(login => ({ login }));
+        for (const login of assignees) {
+          state.events.push({
+            event: 'assigned',
+            created_at: getNow(),
+            actor: { login: 'github-actions[bot]', type: 'Bot' },
+            assignee: { login }
+          });
+        }
       }
       state.issues.set(issueNumber, target);
       state.issue = target;
@@ -93,9 +118,18 @@ function createMockClient(initialState = {}) {
       return target;
     },
     async removeAssignees(issueNumber, assignees) {
+      const getNow = () => (typeof state.now === 'function' ? state.now() : (state.now ? new Date(state.now).toISOString() : new Date().toISOString()));
       const target = state.issues.get(issueNumber) || state.issue;
       const loginsToRemove = new Set(assignees);
       target.assignees = (target.assignees || []).filter(a => !loginsToRemove.has(a.login));
+      for (const login of assignees) {
+        state.events.push({
+          event: 'unassigned',
+          created_at: getNow(),
+          actor: { login: 'github-actions[bot]', type: 'Bot' },
+          assignee: { login }
+        });
+      }
       state.issues.set(issueNumber, target);
       state.issue = target;
 
@@ -103,6 +137,12 @@ function createMockClient(initialState = {}) {
         state.activeWocsIssues = state.activeWocsIssues.filter(i => i.number !== issueNumber);
       }
       return target;
+    },
+    async listIssueComments(issueNumber) {
+      return state.comments.filter(c => c.issueNumber === issueNumber);
+    },
+    async listIssueEvents(issueNumber) {
+      return [...state.events];
     },
     async listOpenWocsIssuesForAssignee(username) {
       if (state.listIssuesError) {
@@ -499,17 +539,160 @@ describe('Issue Command Bot Tests', () => {
     assert.deepEqual(client.state.issue.assignees, [{ login: 'bobMaintainer' }]);
   });
 
-  test('successful /unclaim by assigned contributor', async () => {
+  test('successful /unclaim by assigned contributor creates durable marker and records bot event', async () => {
+    const assignedAt = new Date('2026-11-20T10:00:00.000Z');
+    const expiresAt = new Date(assignedAt.getTime() + 144 * 3600 * 1000);
     const client = createMockClient({
       issue: { assignees: [{ login: 'currentAssignee' }] }
     });
+    // Seed initial assignment comment
+    client.state.comments.push({
+      id: 1,
+      issueNumber: 101,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: `<!-- wocs-auto-assignment:v1\nissue=101\nassignee=currentAssignee\nassigned_at=${assignedAt.toISOString()}\nexpires_at=${expiresAt.toISOString()}\n-->`,
+      created_at: assignedAt.toISOString()
+    });
+
     const event = makeEvent({ body: '/unclaim', author: 'currentAssignee' });
-    const result = await handleIssueComment({ client, event });
+    const result = await handleIssueComment({ client, event, options: { now: '2026-11-22T10:00:00.000Z' } });
 
     assert.equal(result.handled, true);
     assert.equal(result.action, 'unclaim_success');
     assert.equal(client.state.issue.assignees.length, 0);
-    assert.match(client.state.comments[0].body, /unassigned from this issue/i);
+
+    // Comments: 0: initial assignment, 1: voluntary unclaim marker, 2: unassign success response
+    assert.equal(client.state.comments.length, 3);
+    const unclaimMarker = client.state.comments[1].body;
+    assert.match(unclaimMarker, /<!--\s*wocs-voluntary-unclaim:v1/);
+    assert.match(unclaimMarker, /issue=101/);
+    assert.match(unclaimMarker, /assignee=currentAssignee/);
+    assert.match(unclaimMarker, /assigned_at=2026-11-20T10:00:00\.000Z/);
+    assert.match(unclaimMarker, /expires_at=2026-11-26T10:00:00\.000Z/);
+    assert.match(unclaimMarker, /operation_id=unclaim-101-currentAssignee-/);
+
+    assert.match(client.state.comments[2].body, /unassigned from this issue/i);
+
+    // Verify unassignment event actor in production modeling
+    const unassignedEvent = client.state.events.find(e => e.event === 'unassigned');
+    assert.ok(unassignedEvent);
+    assert.equal(unassignedEvent.actor.login, 'github-actions[bot]');
+    assert.equal(unassignedEvent.assignee.login, 'currentAssignee');
+  });
+
+  test('failed voluntary /unclaim marker creation aborts unassignment', async () => {
+    const client = createMockClient({
+      issue: { assignees: [{ login: 'currentAssignee' }] }
+    });
+    // Simulate createComment failure when persisting unclaim marker
+    let createCount = 0;
+    client.createComment = async (issueNumber, body) => {
+      createCount++;
+      if (createCount === 1) {
+        throw new Error('500 Internal Server Error when posting unclaim marker');
+      }
+      client.state.comments.push({ issueNumber, body });
+      return { id: 2, body };
+    };
+
+    const event = makeEvent({ body: '/unclaim', author: 'currentAssignee' });
+    const result = await handleIssueComment({ client, event });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'unclaim_failed_marker_error');
+    // Contributor MUST remain assigned because marker failed
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'currentAssignee' }]);
+    assert.match(client.state.comments[0].body, /unassignment could not be initiated due to a GitHub API error/i);
+  });
+
+  test('actual assignment event timestamp anchors 144-hour deadline', async () => {
+    const fixedNow = '2026-11-29T12:00:00.000Z';
+    const eventTime = '2026-11-29T12:05:30.000Z';
+    const client = createMockClient({ now: fixedNow });
+    const origAddAssignees = client.addAssignees.bind(client);
+    client.addAssignees = async (num, assignees) => {
+      const res = await origAddAssignees(num, assignees);
+      const ev = client.state.events.find(e => e.event === 'assigned' && e.assignee.login === assignees[0]);
+      if (ev) ev.created_at = eventTime;
+      return res;
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'newContributor' });
+    const result = await handleIssueComment({ client, event, options: { now: fixedNow } });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_approved');
+    assert.equal(client.state.comments.length, 2);
+
+    const confirmationComment = client.state.comments[1].body;
+    assert.match(confirmationComment, /assigned_at=2026-11-29T12:05:30\.000Z/);
+    assert.match(confirmationComment, /expires_at=2026-12-05T12:05:30\.000Z/); // exactly 144 hours later
+  });
+
+  test('missing or unverifiable assignment event triggers safe rollback', async () => {
+    const client = createMockClient();
+    // Clear events so assignment event cannot be established
+    client.listIssueEvents = async () => [];
+
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /Assignment event could not be verified on issue #101.*safely rolled back/
+    );
+
+    // Contributor safely rolled back
+    assert.deepEqual(client.state.issue.assignees, []);
+  });
+
+  test('manual assignment race: maintainer assigns Charlie, bot rolls back only Alice', async () => {
+    const client = createMockClient();
+    const origAddAssignees = client.addAssignees.bind(client);
+    client.addAssignees = async (num, assignees) => {
+      // Simulate maintainer assigning charlieMaintainer concurrently
+      client.state.events.push({
+        event: 'assigned',
+        created_at: new Date('2026-11-29T12:00:01.000Z').toISOString(),
+        actor: { login: 'projectOwner', type: 'User' },
+        assignee: { login: 'charlieMaintainer' }
+      });
+      const res = await origAddAssignees(num, assignees);
+      // Both charlie and alice now assigned
+      client.state.issue.assignees = [{ login: 'charlieMaintainer' }, { login: assignees[0] }];
+      return client.state.issue;
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+    const result = await handleIssueComment({ client, event });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_rejected_manual_assignment_race');
+    // Charlie is PRESERVED, Alice is REMOVED
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'charlieMaintainer' }]);
+    // Informs Alice that issue was assigned to charlieMaintainer
+    assert.match(client.state.comments[1].body, /already been assigned to @charlieMaintainer/i);
+  });
+
+  test('ambiguous assignment provenance aborts without destructive rollback', async () => {
+    const client = createMockClient();
+    client.addAssignees = async (num, assignees) => {
+      // Issue ends up with multiple assignees, but listIssueEvents fails
+      client.state.issue.assignees = [{ login: 'charlieMaintainer' }, { login: assignees[0] }];
+      return client.state.issue;
+    };
+    client.listIssueEvents = async () => {
+      throw new Error('Events API 500 error');
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+    const result = await handleIssueComment({ client, event });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_ambiguous_race_error');
+    // Both remain assigned - bot does NOT guess or destructively remove maintainer's assignee
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'charlieMaintainer' }, { login: 'aliceContributor' }]);
+    assert.match(client.state.comments[1].body, /ambiguous concurrent assignment was detected/i);
   });
 
   test('attempted /unclaim by another user is rejected', async () => {

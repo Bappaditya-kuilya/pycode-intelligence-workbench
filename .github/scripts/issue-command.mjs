@@ -11,7 +11,12 @@ import * as templates from './lib/response-templates.mjs';
 import {
   MAX_ACTIVE_WOCS_ISSUES,
   ASSIGNMENT_PR_WINDOW_MS,
-  formatAssignmentIntentMetadata
+  TRUSTED_BOT_LOGIN,
+  formatAssignmentIntentMetadata,
+  formatVoluntaryUnclaimMetadata,
+  parseAssignmentMetadata,
+  parseAssignmentIntentMetadata,
+  isTrustedBotComment
 } from './lib/constants.mjs';
 
 export const DEFAULT_AUTHORIZED_ROLES = ['admin', 'maintain', 'write'];
@@ -626,8 +631,67 @@ export async function handleIssueComment({ client, event, options = {} }) {
       return { handled: true, action: 'unclaim_not_assignee' };
     }
 
-    // Remove assignment
-    await client.removeAssignees(issueNumber, [commentAuthor]);
+    // Retrieve issue comments to bind unclaim marker to exact active assignment metadata
+    let comments = [];
+    if (typeof client.listIssueComments === 'function') {
+      try {
+        comments = await client.listIssueComments(issueNumber);
+      } catch (err) {
+        console.warn(`Failed to retrieve comments during /unclaim on #${issueNumber}: ${err.message}`);
+      }
+    }
+
+    // Find the latest trusted assignment metadata for this assignee
+    const botRecords = [];
+    for (const comment of comments) {
+      if (isTrustedBotComment(comment)) {
+        const meta = parseAssignmentMetadata(comment.body);
+        if (meta && meta.assignee === commentAuthor) {
+          botRecords.push(meta);
+          continue;
+        }
+        const intent = parseAssignmentIntentMetadata(comment.body);
+        if (intent && intent.assignee === commentAuthor) {
+          botRecords.push(intent);
+        }
+      }
+    }
+    botRecords.sort((a, b) => b.assignedAt.getTime() - a.assignedAt.getTime());
+    const activeAssignment = botRecords[0];
+
+    const unclaimTimestamp = options.now ? new Date(options.now) : new Date();
+    const operationId = `unclaim-${issueNumber}-${commentAuthor}-${unclaimTimestamp.getTime()}`;
+
+    const unclaimMarker = formatVoluntaryUnclaimMetadata({
+      issueNumber,
+      assignee: commentAuthor,
+      assignedAt: activeAssignment?.assignedAt,
+      expiresAt: activeAssignment?.expiresAt,
+      requestedAt: unclaimTimestamp,
+      operationId
+    });
+
+    // Persist durable voluntary unclaim intent marker BEFORE removing assignee
+    try {
+      await client.createComment(
+        issueNumber,
+        `${unclaimMarker}\n<!-- voluntary unclaim intent for @${commentAuthor} -->`
+      );
+    } catch (err) {
+      await client.createComment(
+        issueNumber,
+        `Hi @${commentAuthor}, unassignment could not be initiated due to a GitHub API error (${err.message}). Assignment preserved.`
+      );
+      return { handled: true, action: 'unclaim_failed_marker_error' };
+    }
+
+    // Remove assignment via GitHub API
+    try {
+      await client.removeAssignees(issueNumber, [commentAuthor]);
+    } catch (err) {
+      await client.createComment(issueNumber, `Could not complete unassignment for @${commentAuthor} (${err.message}). Please ask a maintainer for assistance.`);
+      return { handled: true, action: 'unclaim_failed_api_error' };
+    }
 
     // Verify contributor is no longer assigned
     const updatedIssue = await client.getIssue(issueNumber);
@@ -696,7 +760,7 @@ export async function handleIssueComment({ client, event, options = {} }) {
       return { handled: true, action: 'claim_rejected_conflicting_levels' };
     }
 
-    // 6. Verify 2-active-WOCS-issues limit with reliable pagination
+    // 6. Verify 3-active-WOCS-issues limit with reliable pagination
     let activeWocsIssues;
     try {
       activeWocsIssues = await client.listOpenWocsIssuesForAssignee(commentAuthor);
@@ -717,19 +781,20 @@ export async function handleIssueComment({ client, event, options = {} }) {
     }
 
     // 7. Transaction Phase 1: Capture intended assignment parameters and establish durable intent
-    const assignedAt = options.now ? new Date(options.now) : new Date();
-    const expiresAt = new Date(assignedAt.getTime() + ASSIGNMENT_PR_WINDOW_MS);
+    const intentTimestamp = options.now ? new Date(options.now) : new Date();
+    const estimatedExpiresAt = new Date(intentTimestamp.getTime() + ASSIGNMENT_PR_WINDOW_MS);
 
     // Persist durable, trusted assignment-intent record before modifying GitHub assignees
     const intentRecord = formatAssignmentIntentMetadata({
       issueNumber,
       assignee: commentAuthor,
-      assignedAt,
-      expiresAt
+      assignedAt: intentTimestamp,
+      expiresAt: estimatedExpiresAt
     });
 
+    let intentComment;
     try {
-      await client.createComment(
+      intentComment = await client.createComment(
         issueNumber,
         `${intentRecord}\n<!-- assignment intent established for @${commentAuthor} -->`
       );
@@ -741,6 +806,8 @@ export async function handleIssueComment({ client, event, options = {} }) {
       );
       return { handled: true, action: 'claim_failed_intent_error' };
     }
+
+    const intentCreatedAt = intentComment?.created_at ? new Date(intentComment.created_at) : intentTimestamp;
 
     // 8. Transaction Phase 2: Perform GitHub assignment
     try {
@@ -770,13 +837,111 @@ export async function handleIssueComment({ client, event, options = {} }) {
 
     const updatedAssignees = (updatedIssue.assignees || []).map(a => a.login);
 
+    // Handle concurrent manual assignment race without leaving multiple assignees
+    if (updatedAssignees.includes(commentAuthor) && updatedAssignees.length > 1) {
+      let issueEvents = [];
+      if (typeof client.listIssueEvents === 'function') {
+        try {
+          issueEvents = await client.listIssueEvents(issueNumber);
+        } catch (evErr) {
+          console.warn(`Failed to retrieve events for race provenance check on #${issueNumber}: ${evErr.message}`);
+        }
+      }
+
+      const otherAssignees = updatedAssignees.filter(login => login !== commentAuthor);
+
+      // Verify automation added commentAuthor
+      const botAssignAuthorEvents = (issueEvents || []).filter(e =>
+        e.event === 'assigned' &&
+        e.assignee?.login === commentAuthor &&
+        (e.actor?.login === TRUSTED_BOT_LOGIN || (e.actor?.type === 'Bot' && e.actor?.login?.includes('github-actions'))) &&
+        new Date(e.created_at).getTime() >= intentCreatedAt.getTime() - 5000
+      );
+      const automationAddedAuthor = botAssignAuthorEvents.length > 0;
+
+      // Check if other assignees were added (manual maintainer assignment)
+      const otherAssignEvents = (issueEvents || []).filter(e =>
+        e.event === 'assigned' &&
+        otherAssignees.includes(e.assignee?.login)
+      );
+      const manualAssigneesPreserved = otherAssignees.length > 0 && otherAssignEvents.length > 0;
+
+      if (automationAddedAuthor && manualAssigneesPreserved) {
+        // Safe race handling: remove ONLY commentAuthor, preserving the manual assignee(s)
+        try {
+          await client.removeAssignees(issueNumber, [commentAuthor]);
+        } catch (remErr) {
+          throw new Error(`Concurrent manual assignment race detected on issue #${issueNumber}. Attempted to remove automation-added @${commentAuthor} but removeAssignees failed (${remErr.message}). Issue now has multiple assignees (${updatedAssignees.join(', ')}).`);
+        }
+
+        // Verify final state: commentAuthor removed, otherAssignees intact
+        let postRaceIssue;
+        try {
+          postRaceIssue = await client.getIssue(issueNumber);
+        } catch (getErr) {
+          throw new Error(`Concurrent manual assignment race: removed @${commentAuthor}, but post-race verification failed (${getErr.message}).`);
+        }
+        const postRaceAssignees = (postRaceIssue.assignees || []).map(a => a.login);
+        if (!postRaceAssignees.includes(commentAuthor) && otherAssignees.every(o => postRaceAssignees.includes(o))) {
+          await client.createComment(issueNumber, templates.alreadyAssigned(otherAssignees[0]));
+          return { handled: true, action: 'claim_rejected_manual_assignment_race' };
+        } else {
+          throw new Error(`Concurrent manual assignment race on issue #${issueNumber}: rollback could not be verified. Current assignees: ${postRaceAssignees.join(', ')}.`);
+        }
+      } else {
+        // Ambiguous provenance: do NOT perform destructive guess
+        await client.createComment(
+          issueNumber,
+          `Hi @${commentAuthor}, an ambiguous concurrent assignment was detected on this issue with multiple assignees (${updatedAssignees.join(', ')}). Automation aborted rollback to avoid removing manual assignments. A maintainer must review and resolve issue assignees.`
+        );
+        return { handled: true, action: 'claim_ambiguous_race_error' };
+      }
+    }
+
     if (updatedAssignees.includes(commentAuthor) && updatedAssignees.length === 1) {
+      // Retrieve relevant GitHub issue assignment event to anchor authoritative assignedAt
+      let matchingEvent = null;
+      if (typeof client.listIssueEvents === 'function') {
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            const events = await client.listIssueEvents(issueNumber);
+            const candidates = (events || []).filter(e =>
+              e.event === 'assigned' &&
+              e.assignee?.login === commentAuthor &&
+              (e.actor?.login === TRUSTED_BOT_LOGIN || (e.actor?.type === 'Bot' && e.actor?.login?.includes('github-actions'))) &&
+              new Date(e.created_at).getTime() >= intentCreatedAt.getTime() - 2000
+            );
+            if (candidates.length > 0) {
+              candidates.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
+              matchingEvent = candidates[0];
+              break;
+            }
+          } catch (evErr) {
+            console.warn(`Attempt ${attempt} to list issue events on #${issueNumber} failed: ${evErr.message}`);
+          }
+        }
+      }
+
+      if (!matchingEvent) {
+        console.error(`Could not locate authoritative assignment event on issue #${issueNumber} for @${commentAuthor}. Executing rollback.`);
+        const rollback = await executeAssignmentRollback(client, issueNumber, commentAuthor);
+        if (rollback.verified) {
+          throw new Error(`Assignment event could not be verified on issue #${issueNumber}. Assignment for @${commentAuthor} was safely rolled back to prevent untracked deadline state.`);
+        } else {
+          throw new Error(`Assignment event could not be verified on issue #${issueNumber}. Rollback failed or could not be verified (${rollback.message}). Assignment for @${commentAuthor} may still be active on GitHub.`);
+        }
+      }
+
+      // Use event's created_at as authoritative assignedAt
+      const authoritativeAssignedAt = new Date(matchingEvent.created_at);
+      const authoritativeExpiresAt = new Date(authoritativeAssignedAt.getTime() + ASSIGNMENT_PR_WINDOW_MS);
+
       try {
         await client.createComment(
           issueNumber,
           templates.successfulAssignment(commentAuthor, client.owner, client.repo, {
-            assignedAt,
-            expiresAt,
+            assignedAt: authoritativeAssignedAt,
+            expiresAt: authoritativeExpiresAt,
             issueNumber
           })
         );

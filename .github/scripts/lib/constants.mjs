@@ -21,6 +21,7 @@ export const MARKERS = {
   ASSIGNMENT_EXPIRED_LEGACY: '<!-- wocs-assignment-expired:v1 -->',
   EXPIRY_OPERATION_PREFIX: '<!-- wocs-expiry-operation:v1',
   ASSIGNMENT_INTENT_PREFIX: '<!-- wocs-assignment-intent:v1',
+  VOLUNTARY_UNCLAIM_PREFIX: '<!-- wocs-voluntary-unclaim:v1',
   PR_INTAKE: '<!-- pycode-pr-intake:v1 -->'
 };
 
@@ -217,6 +218,91 @@ export function parseExpiryOperationMetadata(commentBody) {
     assignee,
     assignedAt,
     expiresAt
+  };
+}
+
+/**
+ * Formats a durable, assignment-specific voluntary-unclaim intent marker.
+ *
+ * @param {object} params
+ * @param {number} params.issueNumber
+ * @param {string} params.assignee
+ * @param {Date | string | number} [params.assignedAt]
+ * @param {Date | string | number} [params.expiresAt]
+ * @param {Date | string | number} [params.requestedAt]
+ * @param {string} [params.operationId]
+ * @returns {string} Machine-readable HTML comment marker
+ */
+export function formatVoluntaryUnclaimMetadata({ issueNumber, assignee, assignedAt, expiresAt, requestedAt, operationId }) {
+  const reqDate = requestedAt instanceof Date ? requestedAt : new Date(requestedAt || Date.now());
+  const lines = [
+    '<!-- wocs-voluntary-unclaim:v1',
+    `issue=${issueNumber}`,
+    `assignee=${assignee}`
+  ];
+  if (assignedAt) {
+    const aDate = assignedAt instanceof Date ? assignedAt : new Date(assignedAt);
+    if (!isNaN(aDate.getTime())) {
+      lines.push(`assigned_at=${aDate.toISOString()}`);
+    }
+  }
+  if (expiresAt) {
+    const eDate = expiresAt instanceof Date ? expiresAt : new Date(expiresAt);
+    if (!isNaN(eDate.getTime())) {
+      lines.push(`expires_at=${eDate.toISOString()}`);
+    }
+  }
+  lines.push(`requested_at=${reqDate.toISOString()}`);
+  if (operationId) {
+    lines.push(`operation_id=${operationId}`);
+  }
+  lines.push('-->');
+  return lines.join('\n');
+}
+
+/**
+ * Parses voluntary unclaim metadata from a comment body.
+ *
+ * @param {string} commentBody
+ * @returns {{ version: string, issueNumber: number, assignee: string, assignedAt: Date | null, expiresAt: Date | null, requestedAt: Date | null, operationId: string | null } | null}
+ */
+export function parseVoluntaryUnclaimMetadata(commentBody) {
+  if (!commentBody || typeof commentBody !== 'string') {
+    return null;
+  }
+
+  const match = commentBody.match(/<!--\s*wocs-voluntary-unclaim:v1\s*\r?\n([\s\S]*?)\s*\r?\n-->/i);
+  if (!match) {
+    return null;
+  }
+
+  const lines = match[1].split(/\r?\n/);
+  const data = {};
+  for (const line of lines) {
+    const [k, ...v] = line.split('=');
+    if (k && v.length > 0) {
+      data[k.trim()] = v.join('=').trim();
+    }
+  }
+
+  const issueNumber = data.issue ? parseInt(data.issue, 10) : NaN;
+  const assignee = data.assignee;
+  const assignedAt = data.assigned_at ? new Date(data.assigned_at) : null;
+  const expiresAt = data.expires_at ? new Date(data.expires_at) : null;
+  const requestedAt = data.requested_at ? new Date(data.requested_at) : null;
+
+  if (isNaN(issueNumber) || !assignee) {
+    return null;
+  }
+
+  return {
+    version: 'v1',
+    issueNumber,
+    assignee,
+    assignedAt: assignedAt && !isNaN(assignedAt.getTime()) ? assignedAt : null,
+    expiresAt: expiresAt && !isNaN(expiresAt.getTime()) ? expiresAt : null,
+    requestedAt: requestedAt && !isNaN(requestedAt.getTime()) ? requestedAt : null,
+    operationId: data.operation_id || null
   };
 }
 

@@ -17,6 +17,8 @@ import {
   parseExpiryOperationMetadata,
   formatAssignmentExpiredMetadata,
   parseAssignmentExpiredMetadata,
+  formatVoluntaryUnclaimMetadata,
+  parseVoluntaryUnclaimMetadata,
   hasAssignmentExpiredNotification
 } from '../scripts/lib/constants.mjs';
 import * as templates from '../scripts/lib/response-templates.mjs';
@@ -815,14 +817,28 @@ describe('Phase 6.C — Automated Assignment Expiry & Safety Tests', () => {
       body: formatAssignmentMetadata({ assignee: 'contributorZ', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
     };
 
+    const unclaimTime = new Date(baseAssignedAt.getTime() + 5000);
+    const unclaimComment = {
+      id: 502,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      created_at: unclaimTime.toISOString(),
+      body: formatVoluntaryUnclaimMetadata({
+        issueNumber: 63,
+        assignee: 'contributorZ',
+        assignedAt: baseAssignedAt,
+        expiresAt: baseExpiresAt,
+        requestedAt: unclaimTime
+      })
+    };
+
     const events = [
       { event: 'assigned', created_at: baseAssignedAt.toISOString(), assignee: { login: 'contributorZ' }, actor: { login: 'github-actions[bot]', type: 'Bot' } },
-      { event: 'unassigned', created_at: new Date(baseAssignedAt.getTime() + 5000).toISOString(), assignee: { login: 'contributorZ' }, actor: { login: 'contributorZ', type: 'User' } }
+      { event: 'unassigned', created_at: new Date(baseAssignedAt.getTime() + 6000).toISOString(), assignee: { login: 'contributorZ' }, actor: { login: 'github-actions[bot]', type: 'Bot' } }
     ];
 
     const client = createMockClient({
       openWocsIssues: [issue],
-      comments: new Map([[63, [assignComment]]]),
+      comments: new Map([[63, [assignComment, unclaimComment]]]),
       events: new Map([[63, events]]),
       pulls: []
     });
@@ -1104,5 +1120,253 @@ describe('Phase 6.C — Automated Assignment Expiry & Safety Tests', () => {
     assert.equal(summary.expired, 1);
     assert.equal(client.state.removedAssignees.length, 1);
     assert.equal(client.state.removedAssignees[0].assignees[0], 'reconciledUser');
+  });
+
+  // 34. Failed voluntary /unclaim does not suppress subsequent legitimate expiry
+  test('34. Failed voluntary /unclaim marker does not suppress subsequent legitimate expiry', async () => {
+    const issue = {
+      number: 81,
+      state: 'open',
+      locked: false,
+      labels: [{ name: 'wocs' }, { name: 'level 1' }],
+      assignees: [{ login: 'contributorFailedUnclaim' }]
+    };
+
+    const assignComment = {
+      id: 1101,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatAssignmentMetadata({ assignee: 'contributorFailedUnclaim', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
+    };
+
+    // Failed unclaim: marker exists, but removal API failed earlier so user remained assigned
+    const unclaimTime = new Date(baseAssignedAt.getTime() + 10000);
+    const unclaimComment = {
+      id: 1102,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      created_at: unclaimTime.toISOString(),
+      body: formatVoluntaryUnclaimMetadata({
+        issueNumber: 81,
+        assignee: 'contributorFailedUnclaim',
+        assignedAt: baseAssignedAt,
+        expiresAt: baseExpiresAt,
+        requestedAt: unclaimTime
+      })
+    };
+
+    const events = [
+      { event: 'assigned', created_at: baseAssignedAt.toISOString(), assignee: { login: 'contributorFailedUnclaim' }, actor: { login: 'github-actions[bot]', type: 'Bot' } }
+    ];
+
+    const client = createMockClient({
+      openWocsIssues: [issue],
+      comments: new Map([[81, [assignComment, unclaimComment]]]),
+      events: new Map([[81, events]]),
+      pulls: []
+    });
+
+    const now = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 1);
+    assert.equal(client.state.removedAssignees.length, 1);
+    assert.equal(client.state.removedAssignees[0].assignees[0], 'contributorFailedUnclaim');
+    const expiredNotif = client.state.postedComments.find(c => c.body.includes('assignee=contributorFailedUnclaim') && c.body.includes(MARKERS.ASSIGNMENT_EXPIRED));
+    assert.ok(expiredNotif);
+  });
+
+  // 35. Unassignment event occurring before expiry-operation record cannot trigger recovery
+  test('35. Unassignment event occurring before expiry-operation record cannot trigger recovery', async () => {
+    const issue = {
+      number: 82,
+      state: 'open',
+      locked: false,
+      labels: [{ name: 'wocs' }, { name: 'level 1' }],
+      assignees: []
+    };
+
+    const assignComment = {
+      id: 1201,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatAssignmentMetadata({ assignee: 'contributorEarly', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
+    };
+
+    // Expiry operation record created at T + 10000
+    const opCreatedAt = new Date(baseExpiresAt.getTime() + 10000);
+    const opComment = {
+      id: 1202,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      created_at: opCreatedAt.toISOString(),
+      body: formatExpiryOperationMetadata({ issueNumber: 82, assignee: 'contributorEarly', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
+    };
+
+    // Unassigned event occurred at T + 1000 (significantly before op record creation)
+    const events = [
+      { event: 'assigned', created_at: baseAssignedAt.toISOString(), assignee: { login: 'contributorEarly' }, actor: { login: 'github-actions[bot]', type: 'Bot' } },
+      { event: 'unassigned', created_at: new Date(baseExpiresAt.getTime() + 1000).toISOString(), assignee: { login: 'contributorEarly' }, actor: { login: 'github-actions[bot]', type: 'Bot' } }
+    ];
+
+    const client = createMockClient({
+      openWocsIssues: [issue],
+      comments: new Map([[82, [assignComment, opComment]]]),
+      events: new Map([[82, events]]),
+      pulls: []
+    });
+
+    const now = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 0);
+    assert.equal(client.state.postedComments.length, 0);
+  });
+
+  // 36. Pre-removal recheck: Removing wocs label right before removeAssignees safely aborts unassignment
+  test('36. Pre-removal recheck safely aborts if wocs label is removed before removeAssignees', async () => {
+    const setup = makeExpiredSetup();
+    const issue = setup.openWocsIssues[0];
+    const client = createMockClient(setup);
+
+    let getIssueCount = 0;
+    client.getIssue = async (num) => {
+      getIssueCount++;
+      if (getIssueCount >= 2) {
+        // Label removed by maintainer just before removal
+        return { ...issue, labels: [{ name: 'level 1' }] };
+      }
+      return { ...issue };
+    };
+
+    const now = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 0);
+    assert.equal(client.state.removedAssignees.length, 0);
+  });
+
+  // 37. Multiple pending expiry operations on the same issue recovered independently
+  test('37. Multiple pending expiry operations on same issue recovered independently', async () => {
+    const issue = {
+      number: 83,
+      state: 'open',
+      locked: false,
+      labels: [{ name: 'wocs' }, { name: 'level 1' }],
+      assignees: []
+    };
+
+    const assigned1At = baseAssignedAt;
+    const expires1At = baseExpiresAt;
+    const op1CreatedAt = new Date(expires1At.getTime() + 1000);
+    const unassign1At = new Date(expires1At.getTime() + 2000);
+
+    const assigned2At = new Date(expires1At.getTime() + 10000);
+    const expires2At = new Date(assigned2At.getTime() + ASSIGNMENT_PR_WINDOW_MS);
+    const op2CreatedAt = new Date(expires2At.getTime() + 1000);
+    const unassign2At = new Date(expires2At.getTime() + 2000);
+
+    const comments = [
+      {
+        id: 1301,
+        user: { login: 'github-actions[bot]', type: 'Bot' },
+        created_at: assigned1At.toISOString(),
+        body: formatAssignmentMetadata({ assignee: 'alice', assignedAt: assigned1At, expiresAt: expires1At })
+      },
+      {
+        id: 1302,
+        user: { login: 'github-actions[bot]', type: 'Bot' },
+        created_at: op1CreatedAt.toISOString(),
+        body: formatExpiryOperationMetadata({ issueNumber: 83, assignee: 'alice', assignedAt: assigned1At, expiresAt: expires1At })
+      },
+      {
+        id: 1303,
+        user: { login: 'github-actions[bot]', type: 'Bot' },
+        created_at: assigned2At.toISOString(),
+        body: formatAssignmentMetadata({ assignee: 'bob', assignedAt: assigned2At, expiresAt: expires2At })
+      },
+      {
+        id: 1304,
+        user: { login: 'github-actions[bot]', type: 'Bot' },
+        created_at: op2CreatedAt.toISOString(),
+        body: formatExpiryOperationMetadata({ issueNumber: 83, assignee: 'bob', assignedAt: assigned2At, expiresAt: expires2At })
+      }
+    ];
+
+    const events = [
+      { event: 'assigned', created_at: assigned1At.toISOString(), assignee: { login: 'alice' }, actor: { login: 'github-actions[bot]', type: 'Bot' } },
+      { event: 'unassigned', created_at: unassign1At.toISOString(), assignee: { login: 'alice' }, actor: { login: 'github-actions[bot]', type: 'Bot' } },
+      { event: 'assigned', created_at: assigned2At.toISOString(), assignee: { login: 'bob' }, actor: { login: 'github-actions[bot]', type: 'Bot' } },
+      { event: 'unassigned', created_at: unassign2At.toISOString(), assignee: { login: 'bob' }, actor: { login: 'github-actions[bot]', type: 'Bot' } }
+    ];
+
+    const client = createMockClient({
+      openWocsIssues: [issue],
+      comments: new Map([[83, comments]]),
+      events: new Map([[83, events]]),
+      pulls: []
+    });
+
+    const now = new Date(expires2At.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    // Both alice and bob recovered independently!
+    assert.equal(summary.expired, 2);
+    assert.ok(client.state.postedComments.some(c => c.body.includes('assignee=alice')));
+    assert.ok(client.state.postedComments.some(c => c.body.includes('assignee=bob')));
+  });
+
+  // 38. Newer assignment intent does not suppress older pending expiry notification
+  test('38. Newer assignment intent does not suppress older pending expiry notification', async () => {
+    const issue = {
+      number: 84,
+      state: 'open',
+      locked: false,
+      labels: [{ name: 'wocs' }, { name: 'level 1' }],
+      assignees: []
+    };
+
+    const assignedAt = baseAssignedAt;
+    const expiresAt = baseExpiresAt;
+    const opCreatedAt = new Date(expiresAt.getTime() + 1000);
+    const unassignAt = new Date(expiresAt.getTime() + 2000);
+
+    const newerIntentAt = new Date(expiresAt.getTime() + 5000);
+    const newerIntentExpiresAt = new Date(newerIntentAt.getTime() + ASSIGNMENT_PR_WINDOW_MS);
+
+    const comments = [
+      {
+        id: 1401,
+        user: { login: 'github-actions[bot]', type: 'Bot' },
+        created_at: assignedAt.toISOString(),
+        body: formatAssignmentMetadata({ assignee: 'alice', assignedAt, expiresAt })
+      },
+      {
+        id: 1402,
+        user: { login: 'github-actions[bot]', type: 'Bot' },
+        created_at: opCreatedAt.toISOString(),
+        body: formatExpiryOperationMetadata({ issueNumber: 84, assignee: 'alice', assignedAt, expiresAt })
+      },
+      {
+        id: 1403,
+        user: { login: 'github-actions[bot]', type: 'Bot' },
+        created_at: newerIntentAt.toISOString(),
+        body: formatAssignmentIntentMetadata({ issueNumber: 84, assignee: 'charlie', assignedAt: newerIntentAt, expiresAt: newerIntentExpiresAt })
+      }
+    ];
+
+    const events = [
+      { event: 'assigned', created_at: assignedAt.toISOString(), assignee: { login: 'alice' }, actor: { login: 'github-actions[bot]', type: 'Bot' } },
+      { event: 'unassigned', created_at: unassignAt.toISOString(), assignee: { login: 'alice' }, actor: { login: 'github-actions[bot]', type: 'Bot' } }
+    ];
+
+    const client = createMockClient({
+      openWocsIssues: [issue],
+      comments: new Map([[84, comments]]),
+      events: new Map([[84, events]]),
+      pulls: []
+    });
+
+    const now = new Date(expiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 1);
+    assert.ok(client.state.postedComments.some(c => c.body.includes('assignee=alice')));
   });
 });
