@@ -1,5 +1,5 @@
 import ast
-from typing import Dict, Any, List, Optional, Set, Tuple
+from typing import Dict, Any, Iterator, List, Optional, Set, Tuple
 from app.analyzers.function_index import FunctionIndex, FunctionInfo
 
 BUILTIN_CONTAINER_METHODS: Set[str] = {
@@ -443,6 +443,12 @@ class CallGraph:
         """Finds Strongly Connected Components using Tarjan's algorithm.
 
         Produces SCCs in topological order (callees before callers / bottom-up).
+
+        The traversal is iterative: it keeps an explicit work stack instead of
+        recursing once per call-chain level, so its depth is not bounded by
+        Python's interpreter recursion limit. Callees are visited in the same
+        order as the classic recursive formulation, so SCC membership and
+        ordering are unchanged.
         """
         index_counter = 0
         stack: List[str] = []
@@ -453,36 +459,51 @@ class CallGraph:
 
         vertices = [fid for fid in self.index.functions.keys() if fid != "<module>"]
 
-        def strongconnect(v: str):
+        def visit(v: str) -> Tuple[str, Iterator[str]]:
+            """Assigns v its DFS index and returns its frame for the work stack."""
             nonlocal index_counter
             indices[v] = index_counter
             lowlinks[v] = index_counter
             index_counter += 1
             stack.append(v)
             on_stack.add(v)
+            return v, iter(self.adj_list.get(v, set()))
 
-            for w in self.adj_list.get(v, set()):
-                if w == "<module>":
-                    continue
-                if w not in indices:
-                    strongconnect(w)
-                    lowlinks[v] = min(lowlinks[v], lowlinks[w])
-                elif w in on_stack:
-                    lowlinks[v] = min(lowlinks[v], indices[w])
-
-            if lowlinks[v] == indices[v]:
-                scc = []
-                while True:
-                    w = stack.pop()
-                    on_stack.remove(w)
-                    scc.append(w)
-                    if w == v:
+        for root in vertices:
+            if root in indices:
+                continue
+            # Each frame is (vertex, iterator over its remaining callees); the
+            # iterator remembers where to resume after a callee is finished.
+            work: List[Tuple[str, Iterator[str]]] = [visit(root)]
+            while work:
+                v, callees = work[-1]
+                descended = False
+                for w in callees:
+                    if w == "<module>":
+                        continue
+                    if w not in indices:
+                        work.append(visit(w))
+                        descended = True
                         break
-                scc_list.append(scc)
+                    elif w in on_stack:
+                        lowlinks[v] = min(lowlinks[v], indices[w])
+                if descended:
+                    continue
 
-        for v in vertices:
-            if v not in indices:
-                strongconnect(v)
+                # All callees of v are done: v's frame returns.
+                work.pop()
+                if lowlinks[v] == indices[v]:
+                    scc = []
+                    while True:
+                        w = stack.pop()
+                        on_stack.remove(w)
+                        scc.append(w)
+                        if w == v:
+                            break
+                    scc_list.append(scc)
+                if work:
+                    parent = work[-1][0]
+                    lowlinks[parent] = min(lowlinks[parent], lowlinks[v])
 
         self.sccs = scc_list
         # Map each function to its SCC index
