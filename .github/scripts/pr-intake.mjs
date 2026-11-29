@@ -4,7 +4,7 @@
  * when a human contributor opens a pull request, avoiding duplicate comments.
  */
 
-import { MARKERS } from './lib/constants.mjs';
+import { MARKERS, isTrustedBotComment } from './lib/constants.mjs';
 import * as templates from './lib/response-templates.mjs';
 
 /**
@@ -53,7 +53,7 @@ export async function handlePullRequestIntake({ client, event }) {
     throw new Error(`Failed to check existing comments on PR #${prNumber}: ${err.message}`);
   }
 
-  const alreadyWelcomed = comments.some(c => c.body && c.body.includes(MARKERS.PR_INTAKE));
+  const alreadyWelcomed = comments.some(c => isTrustedBotComment(c) && c.body && c.body.includes(MARKERS.PR_INTAKE));
   if (alreadyWelcomed) {
     return { handled: false, reason: 'PR intake comment already posted' };
   }

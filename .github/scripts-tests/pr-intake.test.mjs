@@ -31,7 +31,7 @@ function createMockClient(initialState = {}) {
       if (state.errors.createComment) {
         throw new Error(state.errors.createComment);
       }
-      const commentObj = { id: Date.now(), body };
+      const commentObj = { id: Date.now(), user: { login: 'github-actions[bot]', type: 'Bot' }, body };
       state.createdComments.push({ prNumber, body });
       const current = state.comments.get(prNumber) || [];
       current.push(commentObj);
@@ -63,7 +63,7 @@ describe('Phase 6.E — Pull Request Intake & Contributor Onboarding Tests', () 
     assert.match(comment, /@contributorAlice/);
     assert.match(comment, /PR #45/);
     assert.match(comment, /Python Code Intelligence & Performance Workbench/);
-    assert.match(comment, /automated checks are being processed/i);
+    assert.match(comment, /initial automated ci checks have completed/i);
     assert.match(comment, /maintainer or mentor will review/i);
     assert.match(comment, new RegExp(WHATSAPP_GROUP_URL.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
     assert.match(comment, /join the group immediately/i);
@@ -131,7 +131,7 @@ describe('Phase 6.E — Pull Request Intake & Contributor Onboarding Tests', () 
   test('5. Idempotent: detects existing intake comment and prevents duplicate comments', async () => {
     const commentsMap = new Map();
     commentsMap.set(45, [
-      { id: 1, body: `${MARKERS.PR_INTAKE}\nExisting welcome message.` }
+      { id: 1, user: { login: 'github-actions[bot]', type: 'Bot' }, body: `${MARKERS.PR_INTAKE}\nExisting welcome message.` }
     ]);
 
     const client = createMockClient({ comments: commentsMap });
@@ -196,5 +196,28 @@ describe('Phase 6.E — Pull Request Intake & Contributor Onboarding Tests', () 
 
     assert.equal(result.handled, false);
     assert.match(result.reason, /Failed to retrieve pull request details/);
+  });
+
+  test('9. User-created marker does NOT suppress the official onboarding comment', async () => {
+    const commentsMap = new Map();
+    // Ordinary contributor posts spoofed marker
+    commentsMap.set(45, [
+      { id: 1, user: { login: 'malicious-contributor', type: 'User' }, body: `${MARKERS.PR_INTAKE}\nUser spoofed marker.` }
+    ]);
+
+    const client = createMockClient({ comments: commentsMap });
+    const event = {
+      action: 'opened',
+      pull_request: {
+        number: 45,
+        user: { login: 'contributorAlice', type: 'User' }
+      }
+    };
+
+    const result = await handlePullRequestIntake({ client, event });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'pr_intake_welcome_posted');
+    assert.equal(client.state.createdComments.length, 1);
   });
 });

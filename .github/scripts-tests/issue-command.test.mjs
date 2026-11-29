@@ -1,6 +1,6 @@
 import { test, describe } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseCommand, extractLinkedIssueNumber } from '../scripts/lib/command-parser.mjs';
+import { parseCommand, extractLinkedIssueNumber, extractAllLinkedIssueNumbers } from '../scripts/lib/command-parser.mjs';
 import {
   handleIssueComment,
   createGitHubClient,
@@ -205,6 +205,12 @@ describe('Command Parser Tests', () => {
     assert.equal(extractLinkedIssueNumber('Resolves #789\nSome notes'), 789);
     assert.equal(extractLinkedIssueNumber('No linked issue here'), null);
   });
+
+  test('extracts all linked issue numbers from PR body', () => {
+    assert.deepEqual(extractAllLinkedIssueNumbers('Closes #101, Fixes #42 and Resolves #789'), [101, 42, 789]);
+    assert.deepEqual(extractAllLinkedIssueNumbers('Fixes: #42\nClosed #99\nCloses #42'), [42, 99]);
+    assert.deepEqual(extractAllLinkedIssueNumbers('No linked issues here'), []);
+  });
 });
 
 describe('Issue Command Bot Tests', () => {
@@ -358,6 +364,45 @@ describe('Issue Command Bot Tests', () => {
     assert.equal(result.handled, true);
     assert.equal(result.action, 'claim_failed_api_error');
     assert.match(client.state.comments[0].body, /assignment could not be completed via GitHub API/i);
+  });
+
+  test('comment API failure after successful assignment rolls back untracked assignment and surfaces error', async () => {
+    const client = createMockClient();
+    // Simulate failure during confirmation comment creation
+    client.createComment = async () => {
+      throw new Error('GitHub API 500 createComment internal error');
+    };
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /Assignment confirmation comment failed to publish on issue #\d+/
+    );
+
+    // Verify contributor was safely rolled back and is no longer assigned
+    assert.deepEqual(client.state.issue.assignees, []);
+  });
+
+  test('comment API failure skips rollback if sole assignee changed to another contributor', async () => {
+    const client = createMockClient();
+    client.createComment = async () => {
+      // Simulate that by the time rollback checks, another maintainer assigned bob
+      client.state.issue.assignees = [{ login: 'bobMaintainer' }];
+      throw new Error('Network timeout');
+    };
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /Assignment confirmation comment failed to publish on issue #\d+/
+    );
+
+    // Verify bob was not removed
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'bobMaintainer' }]);
   });
 
   test('successful /unclaim by assigned contributor', async () => {

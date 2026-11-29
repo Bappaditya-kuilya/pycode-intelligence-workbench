@@ -64,25 +64,42 @@ export function parseCommand(body) {
 }
 
 /**
- * Extracts linked issue number from pull request body.
+ * Extracts all unique linked issue numbers from pull request body.
  * Matches standard GitHub keywords: Closes #123, Fixes #123, Resolves #123, etc.
+ * Supports multiple closing keywords across the body, e.g. "Closes #10, Fixes #20".
  *
  * @param {string} body - Pull request markdown body
- * @returns {number | null} Issue number if found, or null
+ * @returns {number[]} Array of unique issue numbers linked
  */
-export function extractLinkedIssueNumber(body) {
+export function extractAllLinkedIssueNumbers(body) {
   if (!body || typeof body !== 'string') {
-    return null;
+    return [];
   }
 
   // Support Closes #123, Fixes #123, Resolves #123 (case-insensitive)
-  // Also supports Closes: #123 or Fix: #123
-  const pattern = /(?:close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)[:\s]+#(\d+)\b/i;
-  const match = body.match(pattern);
-  if (match) {
+  // Also supports Closes: #123 or Fix: #123, across multiple occurrences
+  const pattern = /(?:close|closes|closed|fix|fixes|fixed|resolve|resolves|resolved)[:\s]+#(\d+)\b/gi;
+  const matches = [...body.matchAll(pattern)];
+  const issueNumbers = [];
+
+  for (const match of matches) {
     const num = parseInt(match[1], 10);
-    return isNaN(num) ? null : num;
+    if (!isNaN(num) && num > 0 && !issueNumbers.includes(num)) {
+      issueNumbers.push(num);
+    }
   }
 
-  return null;
+  return issueNumbers;
+}
+
+/**
+ * Extracts the first linked issue number from pull request body.
+ * Matches standard GitHub keywords: Closes #123, Fixes #123, Resolves #123, etc.
+ *
+ * @param {string} body - Pull request markdown body
+ * @returns {number | null} First issue number if found, or null
+ */
+export function extractLinkedIssueNumber(body) {
+  const all = extractAllLinkedIssueNumbers(body);
+  return all.length > 0 ? all[0] : null;
 }

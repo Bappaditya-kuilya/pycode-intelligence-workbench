@@ -650,15 +650,31 @@ export async function handleIssueComment({ client, event, options = {} }) {
     if (updatedAssignees.includes(commentAuthor) && updatedAssignees.length === 1) {
       const assignedAt = options.now ? new Date(options.now) : new Date();
       const expiresAt = new Date(assignedAt.getTime() + ASSIGNMENT_PR_WINDOW_MS);
-      await client.createComment(
-        issueNumber,
-        templates.successfulAssignment(commentAuthor, client.owner, client.repo, {
-          assignedAt,
-          expiresAt,
-          issueNumber
-        })
-      );
-      return { handled: true, action: 'claim_approved' };
+      try {
+        await client.createComment(
+          issueNumber,
+          templates.successfulAssignment(commentAuthor, client.owner, client.repo, {
+            assignedAt,
+            expiresAt,
+            issueNumber
+          })
+        );
+        return { handled: true, action: 'claim_approved' };
+      } catch (commentErr) {
+        console.error(`Failed to publish assignment confirmation comment on issue #${issueNumber}: ${commentErr.message}`);
+        // Safe rollback recovery: re-fetch issue and verify if commentAuthor is still the sole assignee
+        try {
+          const liveIssue = await client.getIssue(issueNumber);
+          const liveAssignees = (liveIssue.assignees || []).map(a => a.login);
+          if (liveAssignees.length === 1 && liveAssignees[0] === commentAuthor) {
+            await client.removeAssignees(issueNumber, [commentAuthor]);
+            console.warn(`Safely rolled back untracked assignment for @${commentAuthor} on issue #${issueNumber}`);
+          }
+        } catch (rollbackErr) {
+          console.error(`Rollback attempt failed for issue #${issueNumber}: ${rollbackErr.message}`);
+        }
+        throw new Error(`Assignment confirmation comment failed to publish on issue #${issueNumber} (${commentErr.message}). Untracked assignment was safely rolled back.`);
+      }
     } else if (updatedAssignees.length > 0 && !updatedAssignees.includes(commentAuthor)) {
       // Race condition lost
       await client.createComment(issueNumber, templates.alreadyAssigned(updatedAssignees[0]));

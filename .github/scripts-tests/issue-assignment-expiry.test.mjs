@@ -7,6 +7,8 @@ import {
   ASSIGNMENT_PR_WINDOW_MS,
   WHATSAPP_GROUP_URL,
   MARKERS,
+  TRUSTED_BOT_LOGIN,
+  isTrustedBotComment,
   formatAssignmentMetadata,
   parseAssignmentMetadata
 } from '../scripts/lib/constants.mjs';
@@ -80,7 +82,7 @@ function createMockClient(initialState = {}) {
       if (state.errors.createComment) {
         throw new Error(state.errors.createComment);
       }
-      const commentObj = { id: Date.now(), body };
+      const commentObj = { id: Date.now(), user: { login: 'github-actions[bot]', type: 'Bot' }, body };
       state.postedComments.push({ issueNumber, body });
       const currentComments = state.comments.get(issueNumber) || [];
       currentComments.push(commentObj);
@@ -125,6 +127,39 @@ describe('Phase 6.B — Deadline Calculation & Metadata Tests', () => {
     assert.equal(parseAssignmentMetadata(''), null);
     assert.equal(parseAssignmentMetadata('Ordinary comment without metadata'), null);
     assert.equal(parseAssignmentMetadata('<!-- wocs-auto-assignment:v1\ninvalid\n-->'), null);
+  });
+
+  test('parseAssignmentMetadata strictly rejects inconsistent expiry intervals', () => {
+    // Forged premature expiry (interval less than 144 hours)
+    const forgedPremature = `<!-- wocs-auto-assignment:v1
+assignee=alice
+assigned_at=2026-11-29T10:00:00.000Z
+expires_at=2026-11-29T11:00:00.000Z
+-->`;
+    assert.equal(parseAssignmentMetadata(forgedPremature), null);
+
+    // Forged extended expiry (interval greater than 144 hours)
+    const forgedExtended = `<!-- wocs-auto-assignment:v1
+assignee=alice
+assigned_at=2026-11-29T10:00:00.000Z
+expires_at=2026-12-25T10:00:00.000Z
+-->`;
+    assert.equal(parseAssignmentMetadata(forgedExtended), null);
+
+    // Invalid non-date timestamp
+    const invalidDate = `<!-- wocs-auto-assignment:v1
+assignee=alice
+assigned_at=not-a-date
+expires_at=2026-12-05T10:00:00.000Z
+-->`;
+    assert.equal(parseAssignmentMetadata(invalidDate), null);
+  });
+
+  test('isTrustedBotComment accurately identifies bot comments', () => {
+    assert.equal(isTrustedBotComment({ user: { login: 'github-actions[bot]' } }), true);
+    assert.equal(isTrustedBotComment({ user: { login: 'regularUser' } }), false);
+    assert.equal(isTrustedBotComment(null), false);
+    assert.equal(isTrustedBotComment({}), false);
   });
 
   test('repeated assignment produces updated deadline timestamp', () => {
@@ -191,7 +226,8 @@ describe('Phase 6.C — Automated Assignment Expiry & Safety Tests', () => {
     pulls = [],
     eventAssignee = 'contributorA',
     eventTime = baseAssignedAt,
-    includeUnassignedEvent = false
+    includeUnassignedEvent = false,
+    commentAuthor = 'github-actions[bot]'
   } = {}) {
     const issue = {
       number: issueNumber,
@@ -203,6 +239,7 @@ describe('Phase 6.C — Automated Assignment Expiry & Safety Tests', () => {
 
     const assignmentComment = {
       id: 1,
+      user: { login: commentAuthor, type: commentAuthor.includes('[bot]') ? 'Bot' : 'User' },
       body: `${formatAssignmentMetadata({ assignee, assignedAt, expiresAt })}\nClaim approved.`
     };
 
@@ -514,6 +551,160 @@ describe('Phase 6.C — Automated Assignment Expiry & Safety Tests', () => {
     assert.equal(client.state.postedComments.length, 1);
 
     // Run 2: issue now has 0 assignees, should gracefully skip
+    const summary2 = await scanAndExpireAssignments({ client, options: { now } });
+    assert.equal(summary2.expired, 0);
+    assert.equal(client.state.postedComments.length, 1);
+  });
+
+  // 18. Forged metadata from ordinary user is ignored (manual assignment preserved)
+  test('18. Forged metadata from ordinary user is ignored (assignment preserved)', async () => {
+    const setup = makeExpiredSetup({ commentAuthor: 'malicious-attacker' });
+    const client = createMockClient(setup);
+
+    const now = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 0);
+    assert.equal(summary.skippedManual, 1);
+    assert.equal(client.state.removedAssignees.length, 0);
+  });
+
+  // 19. Forged expired metadata from ordinary user attempting premature unassignment is rejected
+  test('19. Forged expired metadata from ordinary user attempting premature unassignment is rejected', async () => {
+    const setup = makeExpiredSetup({ commentAuthor: 'sneakyContributor' });
+    const client = createMockClient(setup);
+
+    const now = new Date(baseAssignedAt.getTime() + 3600000); // Only 1 hour in
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 0);
+    assert.equal(summary.skippedManual, 1);
+    assert.equal(client.state.removedAssignees.length, 0);
+  });
+
+  // 20. Forged future metadata from ordinary user attempting to bypass expiry is rejected
+  test('20. Forged future metadata from ordinary user attempting to bypass expiry is rejected', async () => {
+    const setup = makeExpiredSetup({ commentAuthor: 'sneakyContributor' });
+    const client = createMockClient(setup);
+
+    const now = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 0);
+    assert.equal(summary.skippedManual, 1);
+    assert.equal(client.state.removedAssignees.length, 0);
+  });
+
+  // 21. PR with multiple linked issues protects candidate when candidate is the 2nd linked issue
+  test('21. PR linking multiple issues protects target issue when target is second linked issue', async () => {
+    const setup = makeExpiredSetup({
+      pulls: [
+        {
+          user: { login: 'contributorA' },
+          body: 'This PR fixes multiple issues.\n\nCloses #99\nFixes #50',
+          created_at: new Date(baseExpiresAt.getTime() - 3600000).toISOString()
+        }
+      ]
+    });
+    const client = createMockClient(setup);
+
+    const now = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 0);
+    assert.equal(summary.skippedProtectedByPr, 1);
+    assert.equal(client.state.removedAssignees.length, 0);
+  });
+
+  // 22. Optimized API usage: verify PR list is retrieved only once across multiple candidate issues
+  test('22. Fetches repository PR list only once across multiple candidate issues', async () => {
+    const issue1 = {
+      number: 51,
+      state: 'open',
+      locked: false,
+      labels: [{ name: 'wocs' }, { name: 'level 1' }],
+      assignees: [{ login: 'user1' }]
+    };
+    const issue2 = {
+      number: 52,
+      state: 'open',
+      locked: false,
+      labels: [{ name: 'wocs' }, { name: 'level 2' }],
+      assignees: [{ login: 'user2' }]
+    };
+
+    const comment1 = {
+      id: 101,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatAssignmentMetadata({ assignee: 'user1', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
+    };
+    const comment2 = {
+      id: 102,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatAssignmentMetadata({ assignee: 'user2', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
+    };
+
+    const events1 = [{ event: 'assigned', created_at: baseAssignedAt.toISOString(), assignee: { login: 'user1' } }];
+    const events2 = [{ event: 'assigned', created_at: baseAssignedAt.toISOString(), assignee: { login: 'user2' } }];
+
+    let listPullRequestsCalls = 0;
+    const client = createMockClient({
+      openWocsIssues: [issue1, issue2],
+      comments: new Map([[51, [comment1]], [52, [comment2]]]),
+      events: new Map([[51, events1], [52, events2]]),
+      pulls: []
+    });
+
+    const origListPullRequests = client.listPullRequests.bind(client);
+    client.listPullRequests = async (opts) => {
+      listPullRequestsCalls++;
+      return origListPullRequests(opts);
+    };
+
+    const now = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 2);
+    assert.equal(listPullRequestsCalls, 1, 'listPullRequests should be called exactly once and cached');
+  });
+
+  // 23. Recovery retry: unassigned expired issue without notification retries and posts missing notification
+  test('23. Unassigned expired issue without notification retries and posts missing notification', async () => {
+    const issue = {
+      number: 60,
+      state: 'open',
+      locked: false,
+      labels: [{ name: 'wocs' }, { name: 'level 1' }],
+      assignees: [] // Unassigned from previous run where notification failed
+    };
+
+    const comment = {
+      id: 201,
+      user: { login: 'github-actions[bot]', type: 'Bot' },
+      body: formatAssignmentMetadata({ assignee: 'unassignedUser', assignedAt: baseAssignedAt, expiresAt: baseExpiresAt })
+    };
+
+    const events = [
+      { event: 'assigned', created_at: baseAssignedAt.toISOString(), assignee: { login: 'unassignedUser' } },
+      { event: 'unassigned', created_at: new Date(baseAssignedAt.getTime() + 1000).toISOString(), assignee: { login: 'unassignedUser' } }
+    ];
+
+    const client = createMockClient({
+      openWocsIssues: [issue],
+      comments: new Map([[60, [comment]]]),
+      events: new Map([[60, events]]),
+      pulls: []
+    });
+
+    const now = new Date(baseExpiresAt.getTime() + 3600000);
+    const summary = await scanAndExpireAssignments({ client, options: { now } });
+
+    assert.equal(summary.expired, 1);
+    assert.equal(client.state.postedComments.length, 1);
+    assert.match(client.state.postedComments[0].body, /<!-- wocs-assignment-expired:v1 -->/);
+    assert.match(client.state.postedComments[0].body, /@unassignedUser/);
+
+    // Subsequent run is idempotent
     const summary2 = await scanAndExpireAssignments({ client, options: { now } });
     assert.equal(summary2.expired, 0);
     assert.equal(client.state.postedComments.length, 1);

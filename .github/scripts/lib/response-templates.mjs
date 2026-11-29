@@ -304,7 +304,7 @@ Hi @${username},
 
 Thank you for submitting PR #${prNumber} to the **Python Code Intelligence & Performance Workbench**!
 
-We have received your contribution. The automated checks are being processed, and a maintainer or mentor will review the changes and communicate any required feedback through this pull request conversation.
+We have received your contribution. Initial automated CI checks have completed (see the CI summary above), and a maintainer or mentor will review your pull request, verify WOCS requirements, and assign the appropriate difficulty level.
 
 ### 📲 Important — Contributor Coordination
 Joining our official WhatsApp group is important for the further contribution steps and project coordination.
