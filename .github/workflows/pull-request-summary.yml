@@ -12,7 +12,7 @@ permissions:
   issues: write
 
 concurrency:
-  group: pr-summary-${{ github.event.workflow_run.id }}
+  group: pr-summary-${{ github.repository }}-${{ github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.id }}
   cancel-in-progress: false
 
 jobs:

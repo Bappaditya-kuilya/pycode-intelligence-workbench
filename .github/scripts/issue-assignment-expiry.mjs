@@ -10,6 +10,9 @@ import * as templates from './lib/response-templates.mjs';
 import {
   MARKERS,
   TRUSTED_BOT_LOGIN,
+  isTrustedBotActor,
+  resolveActiveAssignmentProvenance,
+  resolveExpiryOperationProvenance,
   parseAssignmentMetadata,
   parseAssignmentIntentMetadata,
   formatExpiryOperationMetadata,
@@ -140,63 +143,36 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
               continue;
             }
 
-            // Condition 3: Find matching assignment event for this exact assignment
-            const matchingAssignEvents = (events || []).filter(e =>
-              e.event === 'assigned' &&
-              e.assignee?.login === opMeta.assignee &&
-              (e.actor?.login === TRUSTED_BOT_LOGIN || (e.actor?.type === 'Bot' && e.actor?.login?.includes('github-actions'))) &&
-              Math.abs(new Date(e.created_at).getTime() - opMeta.assignedAt.getTime()) <= 2000
-            );
-            if (matchingAssignEvents.length === 0) {
+            // Condition 3: Resolve assignment event provenance using centralized resolver
+            const provenance = resolveExpiryOperationProvenance({
+              events,
+              assignee: opMeta.assignee,
+              operationMetadata: opMeta,
+              maxCorrelationSkewMs: 120000
+            });
+
+            if (!provenance.verified) {
+              if (provenance.reason === 'missing_actor_information') {
+                summary.errors.push(`Issue #${issueNumber}: Unassignment event for @${opMeta.assignee} is missing actor information`);
+              }
               continue;
             }
-            matchingAssignEvents.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
-            const assignEvent = matchingAssignEvents[matchingAssignEvents.length - 1];
-            const assignEventTime = new Date(assignEvent.created_at).getTime();
 
-            // Find any subsequent assignment event on this issue
-            const allAssignEvents = (events || []).filter(e => e.event === 'assigned');
-            const subsequentAssignEvents = allAssignEvents.filter(e =>
-              new Date(e.created_at).getTime() > assignEventTime
-            );
-            subsequentAssignEvents.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
-            const nextAssignTime = subsequentAssignEvents.length > 0 ? new Date(subsequentAssignEvents[0].created_at).getTime() : Infinity;
+            if (provenance.isManual) {
+              // Human maintainer manually unassigned -> do not notify as automatic expiry
+              continue;
+            }
+
+            const unassignTime = new Date(provenance.unassignEvent.created_at).getTime();
 
             // Condition 4: Check if voluntary /unclaim marker exists for this assignment
             const voluntaryUnclaimComments = comments.filter(c => {
               if (!isTrustedBotComment(c)) return false;
               const unclaim = parseVoluntaryUnclaimMetadata(c.body);
               if (!unclaim || unclaim.issueNumber !== issueNumber || unclaim.assignee !== opMeta.assignee) return false;
-              if (unclaim.assignedAt && Math.abs(unclaim.assignedAt.getTime() - opMeta.assignedAt.getTime()) > 2000) return false;
+              if (unclaim.assignedAt && Math.abs(unclaim.assignedAt.getTime() - provenance.authoritativeAssignedAt.getTime()) > 120000) return false;
               return true;
             });
-
-            // Find unassignment event for this assignee within this assignment window
-            const unassignedEvents = (events || []).filter(e =>
-              e.event === 'unassigned' &&
-              e.assignee?.login === opMeta.assignee &&
-              new Date(e.created_at).getTime() >= assignEventTime &&
-              new Date(e.created_at).getTime() < nextAssignTime
-            );
-
-            if (unassignedEvents.length === 0) {
-              continue;
-            }
-            unassignedEvents.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
-            const relevantUnassignEvent = unassignedEvents[unassignedEvents.length - 1];
-            const unassignTime = new Date(relevantUnassignEvent.created_at).getTime();
-
-            // Verify event actor: must be trusted bot
-            if (!relevantUnassignEvent.actor) {
-              summary.errors.push(`Issue #${issueNumber}: Unassignment event for @${opMeta.assignee} is missing actor information`);
-              continue;
-            }
-            const actorLogin = relevantUnassignEvent.actor?.login;
-            const isBotActor = actorLogin === TRUSTED_BOT_LOGIN || (relevantUnassignEvent.actor?.type === 'Bot' && actorLogin?.includes('github-actions'));
-            if (!isBotActor) {
-              // Human maintainer manually unassigned
-              continue;
-            }
 
             // Check if unassignment was caused by voluntary /unclaim
             const matchingUnclaim = voluntaryUnclaimComments.find(uc => {
@@ -215,20 +191,20 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
               continue;
             }
 
-            // Condition 6: No qualifying PR was submitted within the deadline
-            let allPrs;
+            // Condition 6: No qualifying PR was submitted within the authoritative deadline (Fresh PR query)
+            let freshRecoveryPrs;
             try {
-              allPrs = await getRepositoryPullRequests();
+              freshRecoveryPrs = await client.listPullRequests({ state: 'all' });
             } catch (err) {
               summary.errors.push(`Issue #${issueNumber}: Failed to list pull requests for notification recovery (${err.message})`);
               continue;
             }
 
-            const hasQualifyingPr = allPrs.some(pr => {
+            const hasQualifyingPr = freshRecoveryPrs.some(pr => {
               if (pr.user?.login !== opMeta.assignee) return false;
               const linkedNumbers = extractAllLinkedIssueNumbers(pr.body);
               if (!linkedNumbers.includes(issueNumber)) return false;
-              return new Date(pr.created_at).getTime() <= opMeta.expiresAt.getTime();
+              return new Date(pr.created_at).getTime() <= provenance.authoritativeExpiresAt.getTime();
             });
 
             if (hasQualifyingPr) {
@@ -240,8 +216,8 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
               await client.createComment(
                 issueNumber,
                 templates.assignmentExpired(opMeta.assignee, issueNumber, {
-                  assignedAt: opMeta.assignedAt,
-                  expiresAt: opMeta.expiresAt
+                  assignedAt: provenance.authoritativeAssignedAt,
+                  expiresAt: provenance.authoritativeExpiresAt
                 })
               );
               summary.expired++;
@@ -297,16 +273,6 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
         continue;
       }
 
-      // Select the latest automated assignment record
-      assignmentRecords.sort((a, b) => b.assignedAt.getTime() - a.assignedAt.getTime());
-      const latestRecord = assignmentRecords[0];
-
-      // Check if assignment deadline has been reached (144 hours)
-      if (now.getTime() < latestRecord.expiresAt.getTime()) {
-        summary.skippedNotExpired++;
-        continue;
-      }
-
       // Verify assignment history via REST issue-events API:
       // GET /repos/{owner}/{repo}/issues/{issue_number}/events
       let events;
@@ -317,31 +283,37 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
         continue;
       }
 
-      const assignedEvents = events.filter(e => e.event === 'assigned' && e.assignee?.login === currentAssignee);
-      const unassignedEvents = events.filter(e => e.event === 'unassigned' && e.assignee?.login === currentAssignee);
+      // Resolve authoritative assignment provenance using centralized resolver
+      const provenance = resolveActiveAssignmentProvenance({
+        events,
+        assignee: currentAssignee,
+        metadataList: assignmentRecords,
+        maxCorrelationSkewMs: 120000
+      });
 
-      if (assignedEvents.length === 0) {
-        summary.errors.push(`Issue #${issueNumber}: No assignment events found in event history for @${currentAssignee}`);
+      if (!provenance.verified) {
+        if (provenance.reason === 'missing_actor_information') {
+          summary.errors.push(`Issue #${issueNumber}: Assignment event for @${currentAssignee} is missing actor information`);
+        } else if (provenance.reason === 'no_assignee_events' || provenance.reason === 'no_matching_metadata') {
+          summary.skippedManual++;
+        } else {
+          summary.errors.push(`Issue #${issueNumber}: Assignment provenance could not be verified (${provenance.reason})`);
+        }
         continue;
       }
 
-      // Find latest assigned event
-      assignedEvents.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
-      const lastAssignedEvent = assignedEvents[assignedEvents.length - 1];
-      const lastAssignedTime = new Date(lastAssignedEvent.created_at).getTime();
-
-      // Check if there was an unassigned event AFTER the latest assigned event
-      const subsequentUnassigned = unassignedEvents.some(u => new Date(u.created_at).getTime() > lastAssignedTime);
-      if (subsequentUnassigned) {
-        summary.errors.push(`Issue #${issueNumber}: Inconsistent unassigned event after latest assignment`);
-        continue;
-      }
-
-      // Verify that the event timestamp aligns with the automated metadata record (within 120s tolerance)
-      const timeDiff = Math.abs(lastAssignedTime - latestRecord.assignedAt.getTime());
-      if (timeDiff > 120000) {
-        // Event timestamp differs significantly -> manual reassignment occurred after automated claim
+      if (provenance.isManual) {
+        // Latest assignment event was performed by a human maintainer -> preserve manual assignment
         summary.skippedManual++;
+        continue;
+      }
+
+      const authoritativeAssignedAt = provenance.authoritativeAssignedAt;
+      const authoritativeExpiresAt = provenance.authoritativeExpiresAt;
+
+      // Exact 144-hour deadline check based on authoritative event timestamp (Critical Remediation B)
+      if (now.getTime() < authoritativeExpiresAt.getTime()) {
+        summary.skippedNotExpired++;
         continue;
       }
 
@@ -362,9 +334,9 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
         const linkedNumbers = extractAllLinkedIssueNumbers(pr.body);
         if (!linkedNumbers.includes(issueNumber)) return false;
 
-        // Must have been created at or before expiresAt
+        // Must have been created at or before authoritativeExpiresAt
         const prCreatedTime = new Date(pr.created_at).getTime();
-        return prCreatedTime <= latestRecord.expiresAt.getTime();
+        return prCreatedTime <= authoritativeExpiresAt.getTime();
       });
 
       if (qualifyingPr) {
@@ -404,7 +376,7 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
         return (
           op &&
           op.assignee === currentAssignee &&
-          Math.abs(op.assignedAt.getTime() - latestRecord.assignedAt.getTime()) < 2000
+          Math.abs(op.assignedAt.getTime() - authoritativeAssignedAt.getTime()) < 2000
         );
       });
 
@@ -412,8 +384,8 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
         const opBody = `${formatExpiryOperationMetadata({
           issueNumber,
           assignee: currentAssignee,
-          assignedAt: latestRecord.assignedAt,
-          expiresAt: latestRecord.expiresAt
+          assignedAt: authoritativeAssignedAt,
+          expiresAt: authoritativeExpiresAt
         })}\n<!-- wocs automated expiry operation initiated for @${currentAssignee} -->`;
         try {
           await client.createComment(issueNumber, opBody);
@@ -433,7 +405,7 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
       }
       if (preRemovalIssue.state !== 'open') continue;
 
-      // Recheck the wocs label immediately before removal (Objective 3)
+      // Recheck the wocs label immediately before removal
       const preRemovalLabels = (preRemovalIssue.labels || []).map(l => (typeof l === 'string' ? l : l.name));
       if (!preRemovalLabels.includes('wocs')) {
         summary.errors.push(`Issue #${issueNumber}: WOCS label removed before assignee removal. Aborting removal for safety.`);
@@ -443,12 +415,20 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
       const preRemovalAssignees = (preRemovalIssue.assignees || []).map(a => a.login);
       if (preRemovalAssignees.length !== 1 || preRemovalAssignees[0] !== currentAssignee) continue;
 
-      // Recheck if a qualifying PR appeared
-      const hasQualifyingPrNow = allPrs.some(pr => {
+      // Critical Remediation D: Retrieve fresh repository-wide PR snapshot immediately before destructive removal
+      let freshPrs;
+      try {
+        freshPrs = await client.listPullRequests({ state: 'all' });
+      } catch (err) {
+        summary.errors.push(`Issue #${issueNumber}: Failed to query fresh pull requests before unassignment (${err.message}). Unassignment aborted for contributor protection.`);
+        continue;
+      }
+
+      const hasQualifyingPrNow = freshPrs.some(pr => {
         if (pr.user?.login !== currentAssignee) return false;
         const linkedNumbers = extractAllLinkedIssueNumbers(pr.body);
         if (!linkedNumbers.includes(issueNumber)) return false;
-        return new Date(pr.created_at).getTime() <= latestRecord.expiresAt.getTime();
+        return new Date(pr.created_at).getTime() <= authoritativeExpiresAt.getTime();
       });
       if (hasQualifyingPrNow) {
         summary.skippedProtectedByPr++;
@@ -489,7 +469,7 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
       const alreadyNotified = hasAssignmentExpiredNotification(postComments, {
         issueNumber,
         assignee: currentAssignee,
-        assignedAt: latestRecord.assignedAt
+        assignedAt: authoritativeAssignedAt
       });
 
       if (!alreadyNotified) {
@@ -497,8 +477,8 @@ export async function scanAndExpireAssignments({ client, options = {} }) {
           await client.createComment(
             issueNumber,
             templates.assignmentExpired(currentAssignee, issueNumber, {
-              assignedAt: latestRecord.assignedAt,
-              expiresAt: latestRecord.expiresAt
+              assignedAt: authoritativeAssignedAt,
+              expiresAt: authoritativeExpiresAt
             })
           );
         } catch (err) {

@@ -8,17 +8,18 @@ import {
 import { MARKERS } from '../scripts/lib/response-templates.mjs';
 
 describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
-  // Helper for generating all 4 passing expected jobs
-  const makeAllFourPassingJobs = () => [
+  // Helper for generating all 5 passing expected jobs
+  const makeAllFivePassingJobs = () => [
     { name: 'Backend Validation (Python 3.11)', conclusion: 'success' },
     { name: 'Backend Validation (Python 3.13)', conclusion: 'success' },
+    { name: 'PostgreSQL Fresh Database Migration', conclusion: 'success' },
     { name: 'Frontend Validation (Lint, Typecheck, Build)', conclusion: 'success' },
     { name: 'Maintainer Automation Tests', conclusion: 'success' }
   ];
 
-  // 1. All four expected jobs present and passing
-  test('1. generates markdown summary with success badges when all four expected jobs pass', () => {
-    const jobs = makeAllFourPassingJobs();
+  // 1. All five expected jobs present and passing
+  test('1. generates markdown summary with success badges when all five expected jobs pass', () => {
+    const jobs = makeAllFivePassingJobs();
     const comment = generateCiSummaryComment({
       jobs,
       runUrl: 'https://github.com/owner/repo/actions/runs/12345',
@@ -28,6 +29,7 @@ describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
     assert.ok(comment.includes(MARKERS.PR_CI_SUMMARY));
     assert.match(comment, /Backend Validation \(Python 3.11\).*✅ Passed/);
     assert.match(comment, /Backend Validation \(Python 3.13\).*✅ Passed/);
+    assert.match(comment, /PostgreSQL Fresh Database Migration.*✅ Passed/);
     assert.match(comment, /Frontend Validation \(Lint, Typecheck, Build\).*✅ Passed/);
     assert.match(comment, /Maintainer Automation Tests.*✅ Passed/);
     assert.match(comment, /All automated CI checks passed/);
@@ -39,7 +41,26 @@ describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
     const jobs = [
       { name: 'Backend Validation (Python 3.11)', conclusion: 'success' },
       { name: 'Backend Validation (Python 3.13)', conclusion: 'success' },
+      { name: 'PostgreSQL Fresh Database Migration', conclusion: 'success' },
       { name: 'Frontend Validation (Lint, Typecheck, Build)', conclusion: 'success' }
+    ];
+    const comment = generateCiSummaryComment({
+      jobs,
+      runUrl: 'https://github.com/owner/repo/actions/runs/12345',
+      overallConclusion: 'success'
+    });
+
+    assert.match(comment, /One or more checks failed or incomplete/);
+    assert.ok(!comment.includes('All automated CI checks passed!'));
+  });
+
+  // 2b. Missing PostgreSQL Fresh Database Migration job
+  test('2b. rejects when PostgreSQL Fresh Database Migration job is missing', () => {
+    const jobs = [
+      { name: 'Backend Validation (Python 3.11)', conclusion: 'success' },
+      { name: 'Backend Validation (Python 3.13)', conclusion: 'success' },
+      { name: 'Frontend Validation (Lint, Typecheck, Build)', conclusion: 'success' },
+      { name: 'Maintainer Automation Tests', conclusion: 'success' }
     ];
     const comment = generateCiSummaryComment({
       jobs,
@@ -70,7 +91,7 @@ describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
   // 4. Duplicate expected job
   test('4. rejects when duplicate expected jobs are returned', () => {
     const jobs = [
-      ...makeAllFourPassingJobs(),
+      ...makeAllFivePassingJobs(),
       { name: 'Maintainer Automation Tests', conclusion: 'success' } // duplicate
     ];
     const comment = generateCiSummaryComment({
@@ -88,6 +109,7 @@ describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
     const jobs = [
       { name: 'Backend Validation (Python 3.11)', conclusion: 'failure' },
       { name: 'Backend Validation (Python 3.13)', conclusion: 'success' },
+      { name: 'PostgreSQL Fresh Database Migration', conclusion: 'success' },
       { name: 'Frontend Validation (Lint, Typecheck, Build)', conclusion: 'success' },
       { name: 'Maintainer Automation Tests', conclusion: 'success' }
     ];
@@ -102,11 +124,32 @@ describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
     assert.ok(!comment.includes('All automated CI checks passed!'));
   });
 
+  // 5b. Failed PostgreSQL Migration job
+  test('5b. rejects when PostgreSQL Fresh Database Migration job has failed', () => {
+    const jobs = [
+      { name: 'Backend Validation (Python 3.11)', conclusion: 'success' },
+      { name: 'Backend Validation (Python 3.13)', conclusion: 'success' },
+      { name: 'PostgreSQL Fresh Database Migration', conclusion: 'failure' },
+      { name: 'Frontend Validation (Lint, Typecheck, Build)', conclusion: 'success' },
+      { name: 'Maintainer Automation Tests', conclusion: 'success' }
+    ];
+    const comment = generateCiSummaryComment({
+      jobs,
+      runUrl: 'https://github.com/owner/repo/actions/runs/12345',
+      overallConclusion: 'failure'
+    });
+
+    assert.match(comment, /PostgreSQL Fresh Database Migration.*❌ Failed/);
+    assert.match(comment, /One or more checks failed or incomplete/);
+    assert.ok(!comment.includes('All automated CI checks passed!'));
+  });
+
   // 6. One skipped job
   test('6. rejects when one expected job was skipped', () => {
     const jobs = [
       { name: 'Backend Validation (Python 3.11)', conclusion: 'success' },
       { name: 'Backend Validation (Python 3.13)', conclusion: 'skipped' },
+      { name: 'PostgreSQL Fresh Database Migration', conclusion: 'success' },
       { name: 'Frontend Validation (Lint, Typecheck, Build)', conclusion: 'success' },
       { name: 'Maintainer Automation Tests', conclusion: 'success' }
     ];
@@ -126,6 +169,7 @@ describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
     const jobs = [
       { name: 'Backend Validation (Python 3.11)', conclusion: 'success' },
       { name: 'Backend Validation (Python 3.13)', conclusion: 'cancelled' },
+      { name: 'PostgreSQL Fresh Database Migration', conclusion: 'success' },
       { name: 'Frontend Validation (Lint, Typecheck, Build)', conclusion: 'success' },
       { name: 'Maintainer Automation Tests', conclusion: 'success' }
     ];
@@ -145,6 +189,7 @@ describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
     const jobs = [
       { name: 'Backend Validation (Python 3.11)', conclusion: 'success' },
       { name: 'Backend Validation (Python 3.13)', conclusion: null },
+      { name: 'PostgreSQL Fresh Database Migration', conclusion: 'success' },
       { name: 'Frontend Validation (Lint, Typecheck, Build)', conclusion: 'success' },
       { name: 'Maintainer Automation Tests', conclusion: 'success' }
     ];
@@ -201,7 +246,7 @@ describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
 
     const mockFetch = async (url, opts = {}) => {
       if (url.includes('/actions/runs/123/jobs')) {
-        return { ok: true, json: async () => ({ jobs: makeAllFourPassingJobs() }) };
+        return { ok: true, json: async () => ({ jobs: makeAllFivePassingJobs() }) };
       }
       if (url.includes('/issues/99/comments') && !opts.method) {
         return { ok: false, status: 502 }; // Bad Gateway listing comments
@@ -232,7 +277,7 @@ describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
 
     const mockFetch = async (url, opts = {}) => {
       if (url.includes('/actions/runs/123/jobs')) {
-        return { ok: true, json: async () => ({ jobs: makeAllFourPassingJobs() }) };
+        return { ok: true, json: async () => ({ jobs: makeAllFivePassingJobs() }) };
       }
       if (url.includes('/issues/99/comments') && !opts.method) {
         return {
@@ -264,7 +309,7 @@ describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
 
     const mockFetch = async (url, opts = {}) => {
       if (url.includes('/actions/runs/123/jobs')) {
-        return { ok: true, json: async () => ({ jobs: makeAllFourPassingJobs() }) };
+        return { ok: true, json: async () => ({ jobs: makeAllFivePassingJobs() }) };
       }
       if (url.includes('/issues/99/comments') && !opts.method) {
         return { ok: true, json: async () => [] };
@@ -301,7 +346,7 @@ describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
       if (url.includes('/actions/runs/123/jobs')) {
         return {
           ok: true,
-          json: async () => ({ jobs: makeAllFourPassingJobs() })
+          json: async () => ({ jobs: makeAllFivePassingJobs() })
         };
       }
       if (url.includes('/issues/99/comments') && !opts.method) {
@@ -346,10 +391,10 @@ describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
     assert.equal(postCalled, false, 'Should not create duplicate comment when comment exists on page 2');
   });
 
-  // 15. Four expected jobs plus additional successful unknown job
-  test('15. rejects when four expected jobs are present plus an additional successful unknown job', () => {
+  // 15. Five expected jobs plus additional successful unknown job
+  test('15. rejects when five expected jobs are present plus an additional successful unknown job', () => {
     const jobs = [
-      ...makeAllFourPassingJobs(),
+      ...makeAllFivePassingJobs(),
       { name: 'Unexpected Extra Step', conclusion: 'success' }
     ];
     const comment = generateCiSummaryComment({
@@ -362,10 +407,10 @@ describe('PR CI Summary Tests - Strict Job Validation & Idempotency', () => {
     assert.ok(!comment.includes('All automated CI checks passed!'));
   });
 
-  // 16. Four expected jobs plus additional failed unknown job
-  test('16. rejects when four expected jobs are present plus an additional failed unknown job', () => {
+  // 16. Five expected jobs plus additional failed unknown job
+  test('16. rejects when five expected jobs are present plus an additional failed unknown job', () => {
     const jobs = [
-      ...makeAllFourPassingJobs(),
+      ...makeAllFivePassingJobs(),
       { name: 'Unexpected Extra Step', conclusion: 'failure' }
     ];
     const comment = generateCiSummaryComment({

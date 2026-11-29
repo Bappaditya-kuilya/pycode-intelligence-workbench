@@ -15,6 +15,7 @@ import { MARKERS } from './lib/response-templates.mjs';
 export const EXPECTED_JOBS = [
   'Backend Validation (Python 3.11)',
   'Backend Validation (Python 3.13)',
+  'PostgreSQL Fresh Database Migration',
   'Frontend Validation (Lint, Typecheck, Build)',
   'Maintainer Automation Tests'
 ];

@@ -629,7 +629,7 @@ describe('Issue Command Bot Tests', () => {
     assert.match(confirmationComment, /expires_at=2026-12-05T12:05:30\.000Z/); // exactly 144 hours later
   });
 
-  test('missing or unverifiable assignment event triggers safe rollback', async () => {
+  test('missing assignment event history aborts rollback to protect manual assignment', async () => {
     const client = createMockClient();
     // Clear events so assignment event cannot be established
     client.listIssueEvents = async () => [];
@@ -639,11 +639,39 @@ describe('Issue Command Bot Tests', () => {
       async () => {
         await handleIssueComment({ client, event });
       },
-      /Assignment event could not be verified on issue #101.*safely rolled back/
+      /Assignment event could not be verified on issue #101.*Rollback failed or could not be verified.*No issue events found.*may still be active on GitHub/
     );
 
-    // Contributor safely rolled back
-    assert.deepEqual(client.state.issue.assignees, []);
+    // Contributor remains assigned because rollback aborted without verified provenance
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'aliceContributor' }]);
+  });
+
+  test('human reassignment of same contributor before rollback aborts rollback to preserve manual assignment', async () => {
+    const client = createMockClient();
+    let commentCalls = 0;
+    client.createComment = async (num, body) => {
+      commentCalls++;
+      if (commentCalls === 1) return { id: 1, body };
+      // Before confirmation comment fails, maintainer manually reassigns aliceContributor
+      client.state.events.push({
+        event: 'assigned',
+        created_at: new Date().toISOString(),
+        actor: { login: 'maintainerBob', type: 'User' },
+        assignee: { login: 'aliceContributor' }
+      });
+      throw new Error('Confirmation API error');
+    };
+
+    const event = makeEvent({ body: '/claim', author: 'aliceContributor' });
+    await assert.rejects(
+      async () => {
+        await handleIssueComment({ client, event });
+      },
+      /Rollback failed or could not be verified.*created or modified by a human maintainer.*may still be active on GitHub/
+    );
+
+    // Contributor was preserved because human reassignment occurred
+    assert.deepEqual(client.state.issue.assignees, [{ login: 'aliceContributor' }]);
   });
 
   test('manual assignment race: maintainer assigns Charlie, bot rolls back only Alice', async () => {

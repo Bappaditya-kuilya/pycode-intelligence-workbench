@@ -39,6 +39,228 @@ export function isTrustedBotComment(comment) {
 }
 
 /**
+ * Checks whether an event or commit actor is the trusted GitHub Actions bot.
+ * Strictly checks actor.login === 'github-actions[bot]'.
+ * Does NOT accept arbitrary usernames containing 'github-actions'.
+ *
+ * @param {object} actor - GitHub user/actor object
+ * @returns {boolean}
+ */
+export function isTrustedBotActor(actor) {
+  if (!actor || typeof actor !== 'object') {
+    return false;
+  }
+  return actor.login === TRUSTED_BOT_LOGIN;
+}
+
+/**
+ * Resolves assignment event provenance for an actively assigned contributor.
+ * Evaluates chronological issue events to determine whether the active assignment
+ * was performed by the trusted automation or by a human maintainer.
+ *
+ * @param {object} params
+ * @param {Array<object>} params.events - Issue events array from GitHub REST API
+ * @param {string} params.assignee - Currently assigned contributor username
+ * @param {Array<object>} [params.metadataList] - Trusted bot metadata/intent records
+ * @param {number} [params.maxCorrelationSkewMs=120000] - Maximum timestamp delta for correlation
+ * @returns {{
+ *   verified: boolean,
+ *   isAutomated: boolean,
+ *   isManual: boolean,
+ *   reason?: string,
+ *   event?: object,
+ *   metadata?: object,
+ *   authoritativeAssignedAt?: Date,
+ *   authoritativeExpiresAt?: Date
+ * }}
+ */
+export function resolveActiveAssignmentProvenance({ events, assignee, metadataList = [], maxCorrelationSkewMs = 120000 }) {
+  if (!Array.isArray(events) || events.length === 0) {
+    return { verified: false, isAutomated: false, isManual: false, reason: 'missing_events' };
+  }
+
+  // Filter relevant events for this assignee
+  const relevantEvents = events.filter(
+    e => e && e.assignee?.login === assignee && (e.event === 'assigned' || e.event === 'unassigned')
+  );
+
+  if (relevantEvents.length === 0) {
+    return { verified: false, isAutomated: false, isManual: false, reason: 'no_assignee_events' };
+  }
+
+  // Check for missing or invalid timestamps
+  if (relevantEvents.some(e => !e.created_at || isNaN(new Date(e.created_at).getTime()))) {
+    return { verified: false, isAutomated: false, isManual: false, reason: 'invalid_event_timestamps' };
+  }
+
+  // Sort chronologically (oldest to newest)
+  relevantEvents.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+
+  // Latest event for this assignee
+  const latestEvent = relevantEvents[relevantEvents.length - 1];
+
+  if (latestEvent.event !== 'assigned') {
+    return { verified: false, isAutomated: false, isManual: false, reason: 'latest_event_is_unassigned' };
+  }
+
+  // Check if actor is missing
+  if (!latestEvent.actor) {
+    return { verified: false, isAutomated: false, isManual: false, reason: 'missing_actor_information' };
+  }
+
+  // Check if latest assignment was performed by human maintainer (or untrusted actor)
+  if (!isTrustedBotActor(latestEvent.actor)) {
+    return { verified: true, isAutomated: false, isManual: true, reason: 'human_assigned', event: latestEvent };
+  }
+
+  // The latest assignment event was performed by the trusted bot identity (github-actions[bot]).
+  // Correlate with trusted bot metadata comments (confirmation or intent records)
+  const eventTime = new Date(latestEvent.created_at).getTime();
+
+  let matchingMetadata = null;
+  if (Array.isArray(metadataList) && metadataList.length > 0) {
+    const candidates = metadataList.filter(m => {
+      if (!m || m.assignee !== assignee) return false;
+      const metaTime = m.assignedAt instanceof Date ? m.assignedAt.getTime() : new Date(m.assignedAt).getTime();
+      return Math.abs(eventTime - metaTime) <= maxCorrelationSkewMs;
+    });
+
+    if (candidates.length === 1) {
+      matchingMetadata = candidates[0];
+    } else if (candidates.length > 1) {
+      // Pick the closest matching record
+      candidates.sort((a, b) => {
+        const diffA = Math.abs(eventTime - new Date(a.assignedAt).getTime());
+        const diffB = Math.abs(eventTime - new Date(b.assignedAt).getTime());
+        return diffA - diffB;
+      });
+      matchingMetadata = candidates[0];
+    }
+  }
+
+  if (!matchingMetadata) {
+    return { verified: false, isAutomated: false, isManual: false, reason: 'no_matching_metadata', event: latestEvent };
+  }
+
+  const authoritativeAssignedAt = new Date(latestEvent.created_at);
+  const authoritativeExpiresAt = new Date(authoritativeAssignedAt.getTime() + ASSIGNMENT_PR_WINDOW_MS);
+
+  return {
+    verified: true,
+    isAutomated: true,
+    isManual: false,
+    event: latestEvent,
+    metadata: matchingMetadata,
+    authoritativeAssignedAt,
+    authoritativeExpiresAt
+  };
+}
+
+/**
+ * Resolves assignment and unassignment event provenance for an expiry operation on an unassigned issue.
+ * Used during Case B notification recovery to verify that the unassignment was performed
+ * by the trusted automation and belongs to the exact assignment cycle of the expiry operation.
+ *
+ * @param {object} params
+ * @param {Array<object>} params.events - Issue events array from GitHub REST API
+ * @param {string} params.assignee - Contributor username from the expiry operation
+ * @param {object} params.operationMetadata - Parsed expiry operation metadata
+ * @param {number} [params.maxCorrelationSkewMs=120000] - Tolerance for intent-to-event correlation
+ * @returns {{
+ *   verified: boolean,
+ *   isAutomated: boolean,
+ *   isManual: boolean,
+ *   reason?: string,
+ *   assignEvent?: object,
+ *   unassignEvent?: object,
+ *   authoritativeAssignedAt?: Date,
+ *   authoritativeExpiresAt?: Date
+ * }}
+ */
+export function resolveExpiryOperationProvenance({ events, assignee, operationMetadata, maxCorrelationSkewMs = 120000 }) {
+  if (!Array.isArray(events) || events.length === 0) {
+    return { verified: false, isAutomated: false, isManual: false, reason: 'missing_events' };
+  }
+
+  if (!operationMetadata || !operationMetadata.assignedAt) {
+    return { verified: false, isAutomated: false, isManual: false, reason: 'invalid_operation_metadata' };
+  }
+
+  const targetAssignedTime = operationMetadata.assignedAt instanceof Date
+    ? operationMetadata.assignedAt.getTime()
+    : new Date(operationMetadata.assignedAt).getTime();
+
+  // Find matching bot assignment events for this contributor
+  const botAssignEvents = events.filter(e =>
+    e &&
+    e.event === 'assigned' &&
+    e.assignee?.login === assignee &&
+    isTrustedBotActor(e.actor) &&
+    Math.abs(new Date(e.created_at).getTime() - targetAssignedTime) <= maxCorrelationSkewMs
+  );
+
+  if (botAssignEvents.length === 0) {
+    return { verified: false, isAutomated: false, isManual: false, reason: 'no_matching_bot_assign_event' };
+  }
+
+  if (botAssignEvents.length > 1) {
+    // If multiple assignment events match within skew tolerance, classify as ambiguous if tied
+    const diffs = botAssignEvents.map(e => Math.abs(new Date(e.created_at).getTime() - targetAssignedTime));
+    const minDiff = Math.min(...diffs);
+    const closeCandidates = botAssignEvents.filter(e => Math.abs(new Date(e.created_at).getTime() - targetAssignedTime) === minDiff);
+    if (closeCandidates.length > 1) {
+      return { verified: false, isAutomated: false, isManual: false, reason: 'ambiguous_assignment_events' };
+    }
+  }
+
+  botAssignEvents.sort((a, b) => Math.abs(new Date(a.created_at).getTime() - targetAssignedTime) - Math.abs(new Date(b.created_at).getTime() - targetAssignedTime));
+  const assignEvent = botAssignEvents[0];
+  const authoritativeAssignedAt = new Date(assignEvent.created_at);
+  const authoritativeExpiresAt = new Date(authoritativeAssignedAt.getTime() + ASSIGNMENT_PR_WINDOW_MS);
+  const assignEventTime = authoritativeAssignedAt.getTime();
+
+  // Find any subsequent assignment event on this issue (any assignee) to define the upper bound of this assignment cycle
+  const allAssignEvents = events.filter(e => e && e.event === 'assigned');
+  const subsequentAssignEvents = allAssignEvents.filter(e => new Date(e.created_at).getTime() > assignEventTime);
+  subsequentAssignEvents.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+  const nextAssignTime = subsequentAssignEvents.length > 0 ? new Date(subsequentAssignEvents[0].created_at).getTime() : Infinity;
+
+  // Find unassignment event for this assignee within this assignment cycle [assignEventTime, nextAssignTime)
+  const unassignEvents = events.filter(e =>
+    e &&
+    e.event === 'unassigned' &&
+    e.assignee?.login === assignee &&
+    new Date(e.created_at).getTime() >= assignEventTime &&
+    new Date(e.created_at).getTime() < nextAssignTime
+  );
+
+  if (unassignEvents.length === 0) {
+    return { verified: false, isAutomated: false, isManual: false, reason: 'no_unassigned_event' };
+  }
+
+  unassignEvents.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+  const relevantUnassignEvent = unassignEvents[unassignEvents.length - 1];
+
+  if (!relevantUnassignEvent.actor) {
+    return { verified: false, isAutomated: false, isManual: false, reason: 'missing_actor_information', assignEvent, unassignEvent: relevantUnassignEvent };
+  }
+
+  if (!isTrustedBotActor(relevantUnassignEvent.actor)) {
+    return { verified: true, isAutomated: false, isManual: true, reason: 'human_unassigned', assignEvent, unassignEvent: relevantUnassignEvent };
+  }
+
+  return {
+    verified: true,
+    isAutomated: true,
+    isManual: false,
+    assignEvent,
+    unassignEvent: relevantUnassignEvent,
+    authoritativeAssignedAt,
+    authoritativeExpiresAt
+  };
+}
+
+/**
  * Formats a versioned machine-readable automated assignment metadata marker.
  *
  * @param {object} params

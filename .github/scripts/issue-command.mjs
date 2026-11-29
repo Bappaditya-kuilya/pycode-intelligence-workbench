@@ -12,6 +12,8 @@ import {
   MAX_ACTIVE_WOCS_ISSUES,
   ASSIGNMENT_PR_WINDOW_MS,
   TRUSTED_BOT_LOGIN,
+  isTrustedBotActor,
+  resolveActiveAssignmentProvenance,
   formatAssignmentIntentMetadata,
   formatVoluntaryUnclaimMetadata,
   parseAssignmentMetadata,
@@ -320,12 +322,12 @@ export function createGitHubClient(token, repoFull, fetchFn = globalThis.fetch) 
  * @param {number} issueNumber - Issue number
  * @param {string} commentAuthor - Contributor to remove
  * @returns {Promise<{
- *   status: 'success' | 'failed' | 'unverified' | 'skipped_other_assignee',
+ *   status: 'success' | 'failed' | 'unverified' | 'skipped_other_assignee' | 'skipped_manual_assignment' | 'unverified_provenance',
  *   verified: boolean,
  *   message: string
  * }>}
  */
-async function executeAssignmentRollback(client, issueNumber, commentAuthor) {
+async function executeAssignmentRollback(client, issueNumber, commentAuthor, { intentTimestamp, expectedEvent, maxCorrelationSkewMs = 120000 } = {}) {
   let liveIssue;
   try {
     liveIssue = await client.getIssue(issueNumber);
@@ -352,6 +354,80 @@ async function executeAssignmentRollback(client, issueNumber, commentAuthor) {
       verified: false,
       message: `Contributor @${commentAuthor} is not the sole assignee on issue #${issueNumber} (current: ${liveAssignees.join(', ')}). Rollback aborted to protect other assignees.`
     };
+  }
+
+  // Critical Remediation C: Verify assignment event provenance before attempting removal
+  if (typeof client.listIssueEvents === 'function') {
+    let events;
+    try {
+      events = await client.listIssueEvents(issueNumber);
+    } catch (err) {
+      return {
+        status: 'unverified_provenance',
+        verified: false,
+        message: `Failed to retrieve issue events for rollback provenance check (${err.message}). Rollback aborted to prevent removing manual assignment.`
+      };
+    }
+
+    if (!Array.isArray(events) || events.length === 0) {
+      return {
+        status: 'unverified_provenance',
+        verified: false,
+        message: `No issue events found for issue #${issueNumber}. Rollback aborted to prevent removing manual assignment.`
+      };
+    }
+
+    const relevantEvents = events.filter(
+      e => e && e.assignee?.login === commentAuthor && (e.event === 'assigned' || e.event === 'unassigned')
+    );
+
+    if (relevantEvents.length === 0) {
+      return {
+        status: 'unverified_provenance',
+        verified: false,
+        message: `No assignment event history found for @${commentAuthor} on issue #${issueNumber}. Rollback aborted to prevent removing manual assignment.`
+      };
+    }
+
+    relevantEvents.sort((a, b) => new Date(a.created_at).getTime() - new Date(b.created_at).getTime());
+    const latestEvent = relevantEvents[relevantEvents.length - 1];
+
+    if (latestEvent.event !== 'assigned') {
+      return {
+        status: 'unverified_provenance',
+        verified: false,
+        message: `Latest event for @${commentAuthor} is not an assignment event (${latestEvent.event}). Rollback aborted.`
+      };
+    }
+
+    if (!latestEvent.actor) {
+      return {
+        status: 'unverified_provenance',
+        verified: false,
+        message: `Latest assignment event for @${commentAuthor} is missing actor information. Rollback aborted to prevent removing manual assignment.`
+      };
+    }
+
+    if (!isTrustedBotActor(latestEvent.actor)) {
+      return {
+        status: 'skipped_manual_assignment',
+        verified: false,
+        message: `Assignment for @${commentAuthor} on issue #${issueNumber} was created or modified by a human maintainer (@${latestEvent.actor.login}). Rollback aborted to preserve manual assignment.`
+      };
+    }
+
+    // If intent timestamp is provided, verify correlation
+    if (intentTimestamp) {
+      const eventTime = new Date(latestEvent.created_at).getTime();
+      const intentTime = intentTimestamp instanceof Date ? intentTimestamp.getTime() : new Date(intentTimestamp).getTime();
+      if (Math.abs(eventTime - intentTime) > maxCorrelationSkewMs) {
+        return {
+          status: 'unverified_provenance',
+          verified: false,
+          message: `Latest assignment event timestamp (${latestEvent.created_at}) differs significantly from current claim intent (${new Date(intentTime).toISOString()}). Rollback aborted.`
+        };
+      }
+    }
   }
 
   // Attempt removeAssignees
@@ -631,7 +707,7 @@ export async function handleIssueComment({ client, event, options = {} }) {
       return { handled: true, action: 'unclaim_not_assignee' };
     }
 
-    // Retrieve issue comments to bind unclaim marker to exact active assignment metadata
+    // Retrieve issue comments and events to bind unclaim marker to exact active assignment metadata
     let comments = [];
     if (typeof client.listIssueComments === 'function') {
       try {
@@ -656,8 +732,33 @@ export async function handleIssueComment({ client, event, options = {} }) {
         }
       }
     }
-    botRecords.sort((a, b) => b.assignedAt.getTime() - a.assignedAt.getTime());
-    const activeAssignment = botRecords[0];
+
+    let authoritativeAssignedAt = null;
+    let authoritativeExpiresAt = null;
+
+    if (botRecords.length > 0 && typeof client.listIssueEvents === 'function') {
+      try {
+        const events = await client.listIssueEvents(issueNumber);
+        const provenance = resolveActiveAssignmentProvenance({
+          events,
+          assignee: commentAuthor,
+          metadataList: botRecords,
+          maxCorrelationSkewMs: 120000
+        });
+        if (provenance.verified && provenance.isAutomated) {
+          authoritativeAssignedAt = provenance.authoritativeAssignedAt;
+          authoritativeExpiresAt = provenance.authoritativeExpiresAt;
+        }
+      } catch (evErr) {
+        console.warn(`Failed to retrieve events for /unclaim provenance check on #${issueNumber}: ${evErr.message}`);
+      }
+    }
+
+    if (!authoritativeAssignedAt && botRecords.length > 0) {
+      botRecords.sort((a, b) => b.assignedAt.getTime() - a.assignedAt.getTime());
+      authoritativeAssignedAt = botRecords[0].assignedAt;
+      authoritativeExpiresAt = botRecords[0].expiresAt;
+    }
 
     const unclaimTimestamp = options.now ? new Date(options.now) : new Date();
     const operationId = `unclaim-${issueNumber}-${commentAuthor}-${unclaimTimestamp.getTime()}`;
@@ -665,8 +766,8 @@ export async function handleIssueComment({ client, event, options = {} }) {
     const unclaimMarker = formatVoluntaryUnclaimMetadata({
       issueNumber,
       assignee: commentAuthor,
-      assignedAt: activeAssignment?.assignedAt,
-      expiresAt: activeAssignment?.expiresAt,
+      assignedAt: authoritativeAssignedAt,
+      expiresAt: authoritativeExpiresAt,
       requestedAt: unclaimTimestamp,
       operationId
     });
@@ -827,7 +928,7 @@ export async function handleIssueComment({ client, event, options = {} }) {
       updatedIssue = await client.getIssue(issueNumber);
     } catch (fetchErr) {
       console.error(`Post-assignment getIssue failed on issue #${issueNumber}: ${fetchErr.message}`);
-      const rollback = await executeAssignmentRollback(client, issueNumber, commentAuthor);
+      const rollback = await executeAssignmentRollback(client, issueNumber, commentAuthor, { intentTimestamp: intentCreatedAt });
       if (rollback.verified) {
         throw new Error(`Post-assignment verification failed on issue #${issueNumber} (${fetchErr.message}). Assignment for @${commentAuthor} was safely rolled back and verified.`);
       } else {
@@ -854,7 +955,7 @@ export async function handleIssueComment({ client, event, options = {} }) {
       const botAssignAuthorEvents = (issueEvents || []).filter(e =>
         e.event === 'assigned' &&
         e.assignee?.login === commentAuthor &&
-        (e.actor?.login === TRUSTED_BOT_LOGIN || (e.actor?.type === 'Bot' && e.actor?.login?.includes('github-actions'))) &&
+        isTrustedBotActor(e.actor) &&
         new Date(e.created_at).getTime() >= intentCreatedAt.getTime() - 5000
       );
       const automationAddedAuthor = botAssignAuthorEvents.length > 0;
@@ -908,7 +1009,7 @@ export async function handleIssueComment({ client, event, options = {} }) {
             const candidates = (events || []).filter(e =>
               e.event === 'assigned' &&
               e.assignee?.login === commentAuthor &&
-              (e.actor?.login === TRUSTED_BOT_LOGIN || (e.actor?.type === 'Bot' && e.actor?.login?.includes('github-actions'))) &&
+              isTrustedBotActor(e.actor) &&
               new Date(e.created_at).getTime() >= intentCreatedAt.getTime() - 2000
             );
             if (candidates.length > 0) {
@@ -924,7 +1025,7 @@ export async function handleIssueComment({ client, event, options = {} }) {
 
       if (!matchingEvent) {
         console.error(`Could not locate authoritative assignment event on issue #${issueNumber} for @${commentAuthor}. Executing rollback.`);
-        const rollback = await executeAssignmentRollback(client, issueNumber, commentAuthor);
+        const rollback = await executeAssignmentRollback(client, issueNumber, commentAuthor, { intentTimestamp: intentCreatedAt });
         if (rollback.verified) {
           throw new Error(`Assignment event could not be verified on issue #${issueNumber}. Assignment for @${commentAuthor} was safely rolled back to prevent untracked deadline state.`);
         } else {
@@ -948,7 +1049,10 @@ export async function handleIssueComment({ client, event, options = {} }) {
         return { handled: true, action: 'claim_approved' };
       } catch (commentErr) {
         console.error(`Post-assignment confirmation comment failed on issue #${issueNumber}: ${commentErr.message}`);
-        const rollback = await executeAssignmentRollback(client, issueNumber, commentAuthor);
+        const rollback = await executeAssignmentRollback(client, issueNumber, commentAuthor, {
+          intentTimestamp: intentCreatedAt,
+          expectedEvent: matchingEvent
+        });
         if (rollback.verified) {
           throw new Error(`Assignment confirmation comment failed to publish on issue #${issueNumber} (${commentErr.message}). Assignment for @${commentAuthor} was safely rolled back and verified.`);
         } else {
