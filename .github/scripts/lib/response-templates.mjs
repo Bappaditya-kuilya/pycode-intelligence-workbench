@@ -3,10 +3,16 @@
  * Standardizes all automated responses across issues and pull requests.
  */
 
-export const MARKERS = {
-  ISSUE_INTAKE: '<!-- pycode-workbench-issue-intake -->',
-  PR_CI_SUMMARY: '<!-- pycode-pr-ci-summary -->'
-};
+import {
+  MAX_ACTIVE_WOCS_ISSUES,
+  ASSIGNMENT_PR_WINDOW_DAYS,
+  ASSIGNMENT_PR_WINDOW_MS,
+  WHATSAPP_GROUP_URL,
+  MARKERS,
+  formatAssignmentMetadata
+} from './constants.mjs';
+
+export { MARKERS };
 
 /**
  * Welcome response for newly opened issues.
@@ -24,7 +30,7 @@ export function welcomeIssue(username, owner, repo) {
 ### 📌 Issue Assignment Policy & How to Claim
 - **Wait for formal assignment:** To ensure coordinated development, **do not begin implementation before an issue is formally assigned** to you. Pull requests submitted without an active assignment will not be reviewed.
 - **Requesting assignment:** If you would like to work on this issue, please comment \`/claim\` or \`/assign\` below.
-- **Eligibility:** Issues eligible for Winter of Code Social (WOCS) must carry the \`wocs\` label and exactly one difficulty level (\`level 1\`, \`level 2\`, or \`level 3\`). Each contributor may have at most **two active WOCS issues** assigned concurrently.
+- **Eligibility:** Issues eligible for Winter of Code Social (WOCS) must carry the \`wocs\` label and exactly one difficulty level (\`level 1\`, \`level 2\`, or \`level 3\`). Each contributor may have at most **three active WOCS issues** assigned concurrently.
 
 ### 📋 Contribution Guidelines
 - Please review our [Contribution Guidelines](${contributingUrl}) before starting.
@@ -35,26 +41,42 @@ Happy contributing! 🚀`;
 }
 
 /**
- * B3. Successful assignment message.
+ * B3. Successful assignment message with versioned metadata and 6-day deadline.
  * @param {string} username - Assigned user login
  * @param {string} owner - Repository owner
  * @param {string} repo - Repository name
+ * @param {object} [options]
+ * @param {Date | string | number} [options.assignedAt] - Assignment timestamp
+ * @param {Date | string | number} [options.expiresAt] - Deadline timestamp
+ * @param {number} [options.issueNumber] - Issue number
  * @returns {string} Markdown formatted comment body
  */
-export function successfulAssignment(username, owner, repo) {
+export function successfulAssignment(username, owner, repo, options = {}) {
   const contributingUrl = `https://github.com/${owner}/${repo}/blob/main/CONTRIBUTING.md`;
+  const assignedAt = options.assignedAt ? new Date(options.assignedAt) : new Date();
+  const expiresAt = options.expiresAt ? new Date(options.expiresAt) : new Date(assignedAt.getTime() + ASSIGNMENT_PR_WINDOW_MS);
+  const metadata = formatAssignmentMetadata({ assignee: username, assignedAt, expiresAt });
 
-  return `Hi @${username}!
+  return `${metadata}
+Hi @${username}!
 
-Your issue claim has been successfully approved.
+Your issue claim has been successfully approved. You are now formally assigned to this issue.
 
-You are now the assigned contributor for this issue.
+### ⏱️ Pull Request Submission Deadline
+You have six days from the time of assignment to submit a pull request linked to this issue. If no qualifying pull request is submitted within this period, the automation will automatically release your assignment so that another contributor can work on the issue.
 
-Please review [CONTRIBUTING.md](${contributingUrl}), create a dedicated feature/fix branch from the latest main, and follow the repository's testing and pull-request requirements.
+### 📲 Contributor Coordination (Official WhatsApp Group)
+Joining our official WhatsApp group is important for further steps, project coordination, and mentorship support.
+
+Please join the group immediately:
+👉 [Join the Official WhatsApp Group](${WHATSAPP_GROUP_URL})
+
+### 📋 Contribution Next Steps
+Please review our [Contribution Guidelines](${contributingUrl}), create a dedicated feature/fix branch from the latest main, and follow the repository's testing and pull-request requirements.
 
 Please link this issue in your eventual pull request.
 
-Happy contributing!`;
+Happy contributing! 🚀`;
 }
 
 /**
@@ -107,12 +129,16 @@ Please consult [CONTRIBUTING.md](https://github.com/KartikeyG-world/pycode-intel
  * Response when contributor has reached maximum active WOCS issues limit.
  * @param {string} username - Contributor login
  * @param {number} activeCount - Current active WOCS issues count
+ * @param {number} [maxLimit=MAX_ACTIVE_WOCS_ISSUES] - Maximum allowed active issues
  * @returns {string} Markdown formatted comment body
  */
-export function maxIssuesReached(username, activeCount) {
+export function maxIssuesReached(username, activeCount, maxLimit = MAX_ACTIVE_WOCS_ISSUES) {
+  const limitWords = { 1: 'one', 2: 'two', 3: 'three', 4: 'four', 5: 'five' };
+  const limitWord = limitWords[maxLimit] || `${maxLimit}`;
+
   return `Hi @${username}, you currently have ${activeCount} active WOCS issue(s) assigned in this repository.
 
-To ensure equitable distribution of contributions across all participants, contributors may have at most **two active WOCS issues** assigned simultaneously.
+To ensure equitable distribution of contributions across all participants, contributors may have at most **${limitWord} active WOCS issues** assigned simultaneously.
 
 Please complete or release your existing assigned issue(s) before requesting a new assignment.`;
 }
@@ -174,9 +200,9 @@ export function statusResponse({
   let requesterStr = '';
   if (requester) {
     if (requesterEligible) {
-      requesterStr = `\n- **Your Claim Eligibility (@${requester}):** ✅ **Eligible** (${requesterActiveCount} active WOCS issue${requesterActiveCount === 1 ? '' : 's'} assigned, max 2 allowed)`;
+      requesterStr = `\n- **Your Claim Eligibility (@${requester}):** ✅ **Eligible** (${requesterActiveCount} active WOCS issue${requesterActiveCount === 1 ? '' : 's'} assigned, max ${MAX_ACTIVE_WOCS_ISSUES} allowed)`;
     } else {
-      requesterStr = `\n- **Your Claim Eligibility (@${requester}):** ⚠️ **Not eligible to claim** (${requesterBlockReason || `${requesterActiveCount} active WOCS issues assigned; maximum limit is 2`})`;
+      requesterStr = `\n- **Your Claim Eligibility (@${requester}):** ⚠️ **Not eligible to claim** (${requesterBlockReason || `${requesterActiveCount} active WOCS issues assigned; maximum limit is ${MAX_ACTIVE_WOCS_ISSUES}`})`;
     }
   }
 
@@ -245,4 +271,46 @@ export function levelInvalidIssue(reason) {
   return `⚠️ Cannot apply WOCS level to this pull request:
 
 ${reason}`;
+}
+
+/**
+ * Expiry notification posted when 6-day deadline expires without qualifying PR.
+ * @param {string} username - Contributor login unassigned
+ * @param {number} issueNumber - Expired issue number
+ * @returns {string} Markdown formatted comment body
+ */
+export function assignmentExpired(username, issueNumber) {
+  return `${MARKERS.ASSIGNMENT_EXPIRED}
+Hi @${username},
+
+The six-day pull request submission deadline for this issue (#${issueNumber}) has expired.
+
+As no qualifying pull request linked to this issue was submitted within the 144-hour window, the automated assignment has been automatically released. You have been unassigned from this issue.
+
+This issue is now available for other contributors to claim.
+
+Thank you for your interest, and we encourage you to explore other open issues in the workbench!`;
+}
+
+/**
+ * Welcome response for newly opened pull requests.
+ * @param {string} username - PR author login
+ * @param {number} prNumber - Pull request number
+ * @returns {string} Markdown formatted comment body
+ */
+export function welcomePullRequest(username, prNumber) {
+  return `${MARKERS.PR_INTAKE}
+Hi @${username},
+
+Thank you for submitting PR #${prNumber} to the **Python Code Intelligence & Performance Workbench**!
+
+We have received your contribution. The automated checks are being processed, and a maintainer or mentor will review the changes and communicate any required feedback through this pull request conversation.
+
+### 📲 Important — Contributor Coordination
+Joining our official WhatsApp group is important for the further contribution steps and project coordination.
+
+Please join the group immediately:
+👉 [Join the Official WhatsApp Group](${WHATSAPP_GROUP_URL})
+
+Thank you for contributing to the project! 🚀`;
 }

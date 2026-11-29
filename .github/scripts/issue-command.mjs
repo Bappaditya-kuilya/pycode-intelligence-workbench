@@ -8,6 +8,7 @@
 
 import { parseCommand, extractLinkedIssueNumber } from './lib/command-parser.mjs';
 import * as templates from './lib/response-templates.mjs';
+import { MAX_ACTIVE_WOCS_ISSUES, ASSIGNMENT_PR_WINDOW_MS } from './lib/constants.mjs';
 
 export const DEFAULT_AUTHORIZED_ROLES = ['admin', 'maintain', 'write'];
 export const VALID_LEVELS = ['1', '2', '3'];
@@ -141,6 +142,128 @@ export function createGitHubClient(token, repoFull, fetchFn = globalThis.fetch) 
       }
 
       return allWocsIssues;
+    },
+    /**
+     * Lists all open issues with the 'wocs' label in the repository.
+     * Excludes pull requests.
+     */
+    async listOpenWocsIssues() {
+      const allWocsIssues = [];
+      let page = 1;
+      const perPage = 100;
+
+      while (true) {
+        let issues;
+        try {
+          issues = await request(`/repos/${owner}/${repo}/issues?state=open&labels=wocs&per_page=${perPage}&page=${page}`);
+        } catch (err) {
+          throw new Error(`Failed to query open WOCS issues on page ${page}: ${err.message}`);
+        }
+
+        if (!Array.isArray(issues) || issues.length === 0) {
+          break;
+        }
+
+        for (const item of issues) {
+          if (item.pull_request) continue;
+          allWocsIssues.push(item);
+        }
+
+        if (issues.length < perPage) {
+          break;
+        }
+        page++;
+      }
+
+      return allWocsIssues;
+    },
+    /**
+     * Paginates through all comments on an issue or pull request.
+     */
+    async listIssueComments(issueNumber) {
+      const allComments = [];
+      let page = 1;
+      const perPage = 100;
+
+      while (true) {
+        let comments;
+        try {
+          comments = await request(`/repos/${owner}/${repo}/issues/${issueNumber}/comments?per_page=${perPage}&page=${page}`);
+        } catch (err) {
+          throw new Error(`Failed to query comments for issue #${issueNumber} on page ${page}: ${err.message}`);
+        }
+
+        if (!Array.isArray(comments) || comments.length === 0) {
+          break;
+        }
+
+        allComments.push(...comments);
+        if (comments.length < perPage) {
+          break;
+        }
+        page++;
+      }
+
+      return allComments;
+    },
+    /**
+     * Paginates through issue events via the REST issue-events endpoint:
+     * GET /repos/{owner}/{repo}/issues/{issue_number}/events
+     */
+    async listIssueEvents(issueNumber) {
+      const allEvents = [];
+      let page = 1;
+      const perPage = 100;
+
+      while (true) {
+        let events;
+        try {
+          events = await request(`/repos/${owner}/${repo}/issues/${issueNumber}/events?per_page=${perPage}&page=${page}`);
+        } catch (err) {
+          throw new Error(`Failed to query events for issue #${issueNumber} on page ${page}: ${err.message}`);
+        }
+
+        if (!Array.isArray(events) || events.length === 0) {
+          break;
+        }
+
+        allEvents.push(...events);
+        if (events.length < perPage) {
+          break;
+        }
+        page++;
+      }
+
+      return allEvents;
+    },
+    /**
+     * Paginates through repository pull requests.
+     */
+    async listPullRequests({ state = 'all' } = {}) {
+      const allPrs = [];
+      let page = 1;
+      const perPage = 100;
+
+      while (true) {
+        let prs;
+        try {
+          prs = await request(`/repos/${owner}/${repo}/pulls?state=${encodeURIComponent(state)}&per_page=${perPage}&page=${page}`);
+        } catch (err) {
+          throw new Error(`Failed to query pull requests on page ${page}: ${err.message}`);
+        }
+
+        if (!Array.isArray(prs) || prs.length === 0) {
+          break;
+        }
+
+        allPrs.push(...prs);
+        if (prs.length < perPage) {
+          break;
+        }
+        page++;
+      }
+
+      return allPrs;
     },
     async getCollaboratorPermission(username) {
       try {
@@ -371,7 +494,7 @@ export async function handleIssueComment({ client, event, options = {} }) {
       claimBlockReason = 'Conflicting difficulty labels present';
     }
 
-    // Evaluate requester-specific eligibility under two-active-issue limit
+    // Evaluate requester-specific eligibility under maximum active WOCS issue limit
     let requesterActiveCount = 0;
     let requesterEligible = true;
     let requesterBlockReason = '';
@@ -381,9 +504,9 @@ export async function handleIssueComment({ client, event, options = {} }) {
       const otherActive = activeWocs.filter(i => i.number !== issueNumber);
       requesterActiveCount = otherActive.length;
 
-      if (requesterActiveCount >= 2) {
+      if (requesterActiveCount >= MAX_ACTIVE_WOCS_ISSUES) {
         requesterEligible = false;
-        requesterBlockReason = `You currently have ${requesterActiveCount} active WOCS issues assigned (maximum limit: 2)`;
+        requesterBlockReason = `You currently have ${requesterActiveCount} active WOCS issues assigned (maximum limit: ${MAX_ACTIVE_WOCS_ISSUES})`;
       }
     } catch (err) {
       requesterEligible = false;
@@ -504,8 +627,8 @@ export async function handleIssueComment({ client, event, options = {} }) {
     // Exclude current issue if somehow already returned
     const otherActiveIssues = activeWocsIssues.filter(i => i.number !== issueNumber);
 
-    if (otherActiveIssues.length >= 2) {
-      await client.createComment(issueNumber, templates.maxIssuesReached(commentAuthor, otherActiveIssues.length));
+    if (otherActiveIssues.length >= MAX_ACTIVE_WOCS_ISSUES) {
+      await client.createComment(issueNumber, templates.maxIssuesReached(commentAuthor, otherActiveIssues.length, MAX_ACTIVE_WOCS_ISSUES));
       return { handled: true, action: 'claim_rejected_max_issues' };
     }
 
@@ -525,7 +648,16 @@ export async function handleIssueComment({ client, event, options = {} }) {
     const updatedAssignees = (updatedIssue.assignees || []).map(a => a.login);
 
     if (updatedAssignees.includes(commentAuthor) && updatedAssignees.length === 1) {
-      await client.createComment(issueNumber, templates.successfulAssignment(commentAuthor, client.owner, client.repo));
+      const assignedAt = options.now ? new Date(options.now) : new Date();
+      const expiresAt = new Date(assignedAt.getTime() + ASSIGNMENT_PR_WINDOW_MS);
+      await client.createComment(
+        issueNumber,
+        templates.successfulAssignment(commentAuthor, client.owner, client.repo, {
+          assignedAt,
+          expiresAt,
+          issueNumber
+        })
+      );
       return { handled: true, action: 'claim_approved' };
     } else if (updatedAssignees.length > 0 && !updatedAssignees.includes(commentAuthor)) {
       // Race condition lost

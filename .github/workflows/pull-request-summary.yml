@@ -42,3 +42,13 @@ jobs:
           else
             echo "PR summary script not present on default branch yet. Skipping."
           fi
+
+      - name: Send PR Contributor Onboarding Welcome
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_PATH: ${{ github.event_path }}
+        run: |
+          if [ -f .github/scripts/pr-intake.mjs ]; then
+            node .github/scripts/pr-intake.mjs
+          fi

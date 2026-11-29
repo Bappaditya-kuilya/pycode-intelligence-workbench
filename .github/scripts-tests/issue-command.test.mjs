@@ -312,11 +312,12 @@ describe('Issue Command Bot Tests', () => {
     assert.match(client.state.comments[0].body, /multiple conflicting difficulty labels/i);
   });
 
-  test('maximum active issue limit (> 2 active WOCS issues) rejects claim', async () => {
+  test('maximum active issue limit (>= 3 active WOCS issues) rejects claim', async () => {
     const client = createMockClient({
       activeWocsIssues: [
         { number: 10, title: 'Issue 10' },
-        { number: 11, title: 'Issue 11' }
+        { number: 11, title: 'Issue 11' },
+        { number: 12, title: 'Issue 12' }
       ]
     });
     const event = makeEvent({ body: '/claim', author: 'busyContributor' });
@@ -324,7 +325,27 @@ describe('Issue Command Bot Tests', () => {
 
     assert.equal(result.handled, true);
     assert.equal(result.action, 'claim_rejected_max_issues');
-    assert.match(client.state.comments[0].body, /at most \*\*two active WOCS issues\*\*/i);
+    assert.match(client.state.comments[0].body, /at most \*\*three active WOCS issues\*\*/i);
+  });
+
+  test('contributor with 2 active issues can claim third issue successfully', async () => {
+    const client = createMockClient({
+      activeWocsIssues: [
+        { number: 10, title: 'Issue 10' },
+        { number: 11, title: 'Issue 11' }
+      ]
+    });
+    const event = makeEvent({ body: '/claim', author: 'activeContributor' });
+    const result = await handleIssueComment({ client, event });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'claim_approved');
+    const commentBody = client.state.comments[0].body;
+    assert.match(commentBody, /<!--\s*wocs-auto-assignment:v1/);
+    assert.match(commentBody, /assignee=activeContributor/);
+    assert.match(commentBody, /expires_at=/);
+    assert.match(commentBody, /six days/i);
+    assert.match(commentBody, /https:\/\/chat\.whatsapp\.com\/GZC6R5GKCpWDbr8ozYPp5q\?s=cl&p=a&iam=2/);
   });
 
   test('ineligible GitHub user API failure handled gracefully', async () => {
@@ -374,7 +395,7 @@ describe('Issue Command Bot Tests', () => {
     assert.match(client.state.comments[0].body, /Workbench Maintainer Bot Commands/i);
   });
 
-  test('/status shows available and requester eligible when requester has < 2 active issues', async () => {
+  test('/status shows available and requester eligible when requester has < 3 active issues', async () => {
     const client = createMockClient({
       activeWocsIssues: [{ number: 99, title: 'Existing Task' }]
     });
@@ -388,13 +409,33 @@ describe('Issue Command Bot Tests', () => {
     assert.match(commentBody, /Open for claiming/i);
     assert.match(commentBody, /\*\*Eligible\*\*/i);
     assert.match(commentBody, /1 active WOCS issue/i);
+    assert.match(commentBody, /max 3 allowed/i);
   });
 
-  test('/status shows available but requester NOT eligible when requester has >= 2 active issues', async () => {
+  test('/status shows available and requester eligible when requester has 2 active issues', async () => {
+    const client = createMockClient({
+      activeWocsIssues: [
+        { number: 98, title: 'Task 1' },
+        { number: 99, title: 'Task 2' }
+      ]
+    });
+    const event = makeEvent({ body: '/status', author: 'eligibleContributor' });
+    const result = await handleIssueComment({ client, event });
+
+    assert.equal(result.handled, true);
+    assert.equal(result.action, 'status');
+    const commentBody = client.state.comments[0].body;
+    assert.match(commentBody, /\*\*Eligible\*\*/i);
+    assert.match(commentBody, /2 active WOCS issues/i);
+    assert.match(commentBody, /max 3 allowed/i);
+  });
+
+  test('/status shows available but requester NOT eligible when requester has >= 3 active issues', async () => {
     const client = createMockClient({
       activeWocsIssues: [
         { number: 88, title: 'Task 1' },
-        { number: 89, title: 'Task 2' }
+        { number: 89, title: 'Task 2' },
+        { number: 90, title: 'Task 3' }
       ]
     });
     const event = makeEvent({ body: '/status', author: 'cappedContributor' });
@@ -405,7 +446,7 @@ describe('Issue Command Bot Tests', () => {
     const commentBody = client.state.comments[0].body;
     assert.match(commentBody, /Open for claiming/i);
     assert.match(commentBody, /Not eligible to claim/i);
-    assert.match(commentBody, /maximum limit: 2/i);
+    assert.match(commentBody, /maximum limit: 3/i);
   });
 
   test('/status distinguishes issue unavailability from requester eligibility', async () => {
@@ -684,7 +725,10 @@ describe('Repository-Wide Concurrency & Multi-Issue Quota Serialization Tests', 
   test('1. One contributor claiming two different issues simultaneously in serialized queue', async () => {
     const client = createMockClient({
       autoTrackActiveWocs: true,
-      activeWocsIssues: [{ number: 10, title: 'Existing Task 10' }], // already has 1 active issue
+      activeWocsIssues: [
+        { number: 10, title: 'Existing Task 10' },
+        { number: 20, title: 'Existing Task 20' }
+      ], // already has 2 active issues
       issues: [
         {
           number: 40,
@@ -703,13 +747,13 @@ describe('Repository-Wide Concurrency & Multi-Issue Quota Serialization Tests', 
       ]
     });
 
-    // Event 1: Contributor claims issue 40
+    // Event 1: Contributor claims issue 40 (becomes 3rd active issue -> approved)
     const event1 = {
       action: 'created',
       issue: { number: 40 },
       comment: { user: { login: 'contributorA', type: 'User' }, body: '/claim' }
     };
-    // Event 2: Contributor claims issue 41
+    // Event 2: Contributor claims issue 41 (attempted 4th active issue -> rejected)
     const event2 = {
       action: 'created',
       issue: { number: 41 },
@@ -722,7 +766,7 @@ describe('Repository-Wide Concurrency & Multi-Issue Quota Serialization Tests', 
     assert.equal(res1.action, 'claim_approved');
     assert.deepEqual(client.state.issues.get(40).assignees, [{ login: 'contributorA' }]);
 
-    // When event2 is processed, contributor now has 2 active issues (10 and 40)
+    // When event2 is processed, contributor now has 3 active issues (10, 20, and 40)
     const res2 = await handleIssueComment({ client, event: event2 });
     assert.equal(res2.handled, true);
     assert.equal(res2.action, 'claim_rejected_max_issues');
@@ -740,11 +784,26 @@ describe('Repository-Wide Concurrency & Multi-Issue Quota Serialization Tests', 
     assert.equal(res.action, 'claim_approved');
   });
 
-  test('3. Contributor already having two active WOCS issues is rejected on new claim', async () => {
+  test('2b. Contributor already having two active WOCS issues claims third issue successfully', async () => {
     const client = createMockClient({
       activeWocsIssues: [
         { number: 10, title: 'Task 10' },
         { number: 20, title: 'Task 20' }
+      ]
+    });
+    const event = makeEvent({ body: '/claim', author: 'contributorA' });
+    const res = await handleIssueComment({ client, event });
+
+    assert.equal(res.handled, true);
+    assert.equal(res.action, 'claim_approved');
+  });
+
+  test('3. Contributor already having three active WOCS issues is rejected on new claim', async () => {
+    const client = createMockClient({
+      activeWocsIssues: [
+        { number: 10, title: 'Task 10' },
+        { number: 20, title: 'Task 20' },
+        { number: 30, title: 'Task 30' }
       ]
     });
     const event = makeEvent({ body: '/claim', author: 'busyContributor' });
@@ -759,6 +818,7 @@ describe('Repository-Wide Concurrency & Multi-Issue Quota Serialization Tests', 
     const clientA = createMockClient({
       autoTrackActiveWocs: true,
       activeWocsIssues: [
+        { number: 98, title: 'Task 98' },
         { number: 99, title: 'Task 99' },
         { number: 100, title: 'Task 100' }
       ],
@@ -795,7 +855,7 @@ describe('Repository-Wide Concurrency & Multi-Issue Quota Serialization Tests', 
     const unclaimRes = await handleIssueComment({ client: clientA, event: unclaimEvent });
     assert.equal(unclaimRes.action, 'unclaim_success');
 
-    // Claim on #101 executes second: active count is now 1, so claim succeeds
+    // Claim on #101 executes second: active count is now 2, so claim succeeds
     const claimRes = await handleIssueComment({ client: clientA, event: claimEvent });
     assert.equal(claimRes.action, 'claim_approved');
 
@@ -803,6 +863,7 @@ describe('Repository-Wide Concurrency & Multi-Issue Quota Serialization Tests', 
     const clientB = createMockClient({
       autoTrackActiveWocs: true,
       activeWocsIssues: [
+        { number: 98, title: 'Task 98' },
         { number: 99, title: 'Task 99' },
         { number: 100, title: 'Task 100' }
       ],
@@ -824,7 +885,7 @@ describe('Repository-Wide Concurrency & Multi-Issue Quota Serialization Tests', 
       ]
     });
 
-    // Claim executes first: finds 2 active issues, rejected
+    // Claim executes first: finds 3 active issues, rejected
     const claimResB = await handleIssueComment({ client: clientB, event: claimEvent });
     assert.equal(claimResB.action, 'claim_rejected_max_issues');
 

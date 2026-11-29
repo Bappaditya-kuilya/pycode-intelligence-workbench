@@ -2,3 +2,6 @@ paths:
   .github/workflows/issue-commands.yml:
     ignore:
       - 'unexpected key "queue" for "concurrency" section'
+  .github/workflows/issue-assignment-expiry.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'

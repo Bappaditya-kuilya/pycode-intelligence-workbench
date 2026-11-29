@@ -27,21 +27,28 @@ To streamline contributor onboarding while preserving fair access to tasks, this
 
 #### Assignment Rules & Policies
 1. **Single-Contributor Assignment Guarantee:** Every issue is assigned to **at most one** contributor. Concurrent claim requests are serialized via repository-wide concurrency; once a contributor is confirmed as the assignee, further claim requests are politely rejected.
-2. **Two Active WOCS Issues Limit:** To prevent task hoarding and ensure fair distribution, contributors may have at most **two active WOCS issues** assigned simultaneously across the repository. If you currently hold two assigned open WOCS issues, your `/claim` command will be rejected until you complete or `/unclaim` one of them.
+2. **Three Active WOCS Issues Limit:** To prevent task hoarding and ensure fair distribution, contributors may have at most **three active WOCS issues** assigned simultaneously across the repository. If you currently hold three assigned open WOCS issues, your `/claim` command will be rejected until you complete or `/unclaim` one of them.
 3. **WOCS Eligibility Pre-Conditions:** An issue can only be claimed via `/claim` or `/assign` if:
    - The issue is currently **open** and **unlocked**.
    - The issue has the exact `wocs` label.
    - The issue has **exactly one** approved difficulty level label (`level 1`, `level 2`, or `level 3`).
    - The issue has no current assignee.
 4. **Wait for Formal Confirmation:** **Do not start coding before assignment confirmation.** You are not authorized to begin work until the automation bot replies with a confirmation comment confirming that your issue claim has been approved. Pull requests submitted without an active assignment will not be reviewed.
-5. **Releasing an Issue (`/unclaim`):** If you are unable to complete an assigned issue within a reasonable timeframe, comment `/unclaim` on the issue to release it for other contributors. Only the currently assigned contributor or a repository maintainer can release an assignment.
+5. **Six-Day PR Submission Deadline & Automatic Expiry:**
+   - When assigned via automated `/claim` or `/assign`, you receive **six days (exactly 144 hours)** from the moment of assignment confirmation to submit a qualifying pull request linked to the issue.
+   - A qualifying PR must be authored by the assigned contributor, explicitly reference the issue (e.g. `Closes #123`), and be created at or before the 144-hour deadline. Timely submission protects your assignment, even if the PR is in draft or pending review.
+   - If no qualifying pull request is submitted within 144 hours, the automation bot will automatically release your assignment and post an expiry notification so another contributor can work on the issue.
+   - **Manual Maintainer Assignments:** Assignments made directly by repository maintainers are not subject to automated expiry.
+6. **Releasing an Issue (`/unclaim`):** If you are unable to complete an assigned issue within the six-day deadline, comment `/unclaim` on the issue to release it for other contributors. Only the currently assigned contributor or a repository maintainer can release an assignment.
+7. **Official WhatsApp Contributor Coordination Group:**
+   - All contributors are expected to join the official [Code Social WhatsApp Coordination Group](https://chat.whatsapp.com/GZC6R5GKCpWDbr8ozYPp5q?s=cl&p=a&iam=2) immediately upon assignment or PR submission for project coordination, announcements, and mentorship support.
 
 ### Issue Claiming and Assignment
 - **Inspect discussions:** Review the open issue and any existing comments before requesting assignment.
 - **Request assignment:** Comment on the issue with `/claim` or `/assign`, accompanied by a brief outline of your proposed technical approach or reproduction plan.
 - **Wait for confirmation:** Wait for the bot's confirmation comment and GitHub's assignee list to reflect your assignment before creating your branch.
-- **Issue limits:** Strictly observe the maximum limit of two active WOCS issues.
-- **Releasing issues:** Use `/unclaim` promptly if you encounter blockers or cannot finish the task.
+- **Issue limits:** Strictly observe the maximum limit of three active WOCS issues.
+- **Releasing issues:** Use `/unclaim` promptly if you encounter blockers or cannot finish the task within the 6-day submission window.
 
 ### Git and Branching Workflow
 - **Do not work directly on `main`.**
@@ -62,6 +69,8 @@ Every pull request must:
 - List any known limitations, partial behaviors, or environment constraints.
 - **UI Screenshots:** Any modification altering the frontend user interface, layout, or visual styling must include before/after screenshots or recordings.
 - Update relevant documentation if public behavior or contracts changed.
+
+Upon submission, the maintainer automation system posts a welcoming PR intake comment confirming receipt, outlining automated check status, and inviting you to the official WhatsApp coordination channel. Maintainers and mentors review PRs in order of submission.
 
 ### WOCS Issue and PR Labels
 The project tracks and evaluates contributions using the following exact labels:

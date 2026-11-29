@@ -40,9 +40,10 @@ The automation system is constructed exclusively from native GitHub Actions, the
 |---|---|---|---|---|
 | **Issue Intake** | `.github/workflows/issue-intake.yml` | `issues: [opened]` | Post welcoming comment with assignment & WOCS policies | `issues: write`, `contents: read` |
 | **Issue Commands** | `.github/workflows/issue-commands.yml` | `issue_comment: [created]` | Process `/claim`, `/assign`, `/unclaim`, `/status`, `/help`, and maintainer `/level` | `issues: write`, `pull-requests: write`, `contents: read`, `actions: write` |
+| **Issue Assignment Expiry** | `.github/workflows/issue-assignment-expiry.yml` | `schedule: [0 * * * *]`, `workflow_dispatch` | Scan and release expired automated assignments exceeding 6-day (144h) deadline without qualifying PR | `issues: write`, `pull-requests: read`, `contents: read` |
 | **Pull Request CI** | `.github/workflows/pull-request-ci.yml` | `pull_request: [opened, synchronize, reopened, ready_for_review]` | Run backend test matrices (Python 3.11, 3.13), frontend checks (lint, tsc, build), and maintainer automation tests | `contents: read` |
 | **Pull Request Policy** | `.github/workflows/pull-request-policy.yml` | `pull_request_target: [opened, synchronize, reopened, edited, ready_for_review]`, `workflow_dispatch: [pr_number]` | Enforce branch target, issue linkage, assignment, AI disclosure, and WOCS labels from trusted base ref (fails closed on API error) | `contents: read`, `pull-requests: read`, `issues: read`, `statuses: write` |
-| **Pull Request Summary** | `.github/workflows/pull-request-summary.yml` | `workflow_run: [completed]` on PR CI | Post/update a single consolidated CI summary comment on the pull request with strict 4-job validation and paginated comment search | `pull-requests: write`, `issues: write`, `actions: read`, `contents: read` |
+| **Pull Request Summary & Intake** | `.github/workflows/pull-request-summary.yml` | `workflow_run: [completed]` on PR CI | Post/update consolidated CI summary comment and deliver PR contributor onboarding welcome with WhatsApp invitation | `pull-requests: write`, `issues: write`, `actions: read`, `contents: read` |
 
 ---
 
@@ -59,10 +60,15 @@ Commands are parsed with strict token-level matching. Commands embedded in ordin
   2. The issue has the exact `wocs` label.
   3. The issue has exactly one approved difficulty label (`level 1`, `level 2`, or `level 3`).
   4. The issue has no current assignee.
-  5. The requesting contributor does not already hold **more than two active assigned WOCS issues** in this repository.
+  5. The requesting contributor does not already hold **three active assigned WOCS issues** in this repository (maximum limit: 3).
   6. The user is assignable via GitHub API.
+- **Six-Day PR Submission Deadline & Assignment Marker:**
+  - Upon successful assignment confirmation, the bot records a versioned machine-readable metadata marker (`<!-- wocs-auto-assignment:v1 assignee=... assigned_at=... expires_at=... -->`) in the confirmation comment.
+  - The contributor receives **six days (exactly 144 hours)** from assignment to submit a qualifying pull request linked to the issue.
+  - The confirmation includes a direct link to the official Code Social WhatsApp coordination group with instructions to join immediately.
 - **Cross-Issue & Single-Contributor Concurrency Guarantee:** Uses a single repository-wide GitHub Actions concurrency group (`group: issue-commands-${{ github.repository }}`) configured with `queue: max` and `cancel-in-progress: false`.
-  - **Cross-Issue Protection:** Because the queue is serialized at the repository level rather than per-issue, simultaneous claims submitted by the same contributor on different issues (e.g. `/claim` on #40 and `/claim` on #41) cannot race or bypass the 2-active-WOCS-issue limit. The second request is serialized until the first completes its assignment and updates GitHub state, ensuring the second request re-evaluates the fresh quota and is rejected.
+  - **Cross-Issue Protection:** Because the queue is serialized at the repository level rather than per-issue, simultaneous claims submitted by the same contributor on different issues cannot race or bypass the 3-active-WOCS-issue limit. The subsequent request is serialized until the earlier completes its assignment and updates GitHub state, ensuring the second request re-evaluates the fresh quota and is rejected once 3 active issues are reached.
+  - **Shared Expiry Serialization:** The scheduled assignment expiry scanner (`issue-assignment-expiry.yml`) shares the exact same concurrency group, ensuring that expiry scanning and unassignment cannot race with `/claim`, `/assign`, or `/unclaim`.
   - **Verification Flow:** The bot re-fetches the issue state, verifies that no assignee exists, queries the contributor's paginated active WOCS issue list across all pages (100 items per page, excluding PRs), executes the assignment API call, and verifies the final updated assignee list.
   - **Queue Ordering & Operational Characteristics:**
     - Bot-triggered issue commands sharing the concurrency group are serialized.
@@ -82,7 +88,7 @@ Commands are parsed with strict token-level matching. Commands embedded in ordin
 
 #### `/status`
 - **Action:** Reports issue state, lock status, current assignee, WOCS label presence, difficulty level, and whether the issue is open for claiming (with reasons if blocked).
-- **Requester Eligibility Reporting:** Separately reports the requester's personal claim eligibility under the 2-active-WOCS-issue limit, clearly distinguishing issue availability from personal quota status.
+- **Requester Eligibility Reporting:** Separately reports the requester's personal claim eligibility under the 3-active-WOCS-issue limit, clearly distinguishing issue availability from personal quota status.
 
 #### `/help`
 - **Action:** Displays command usage instructions and policy reminders.
