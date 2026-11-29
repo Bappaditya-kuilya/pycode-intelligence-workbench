@@ -42,7 +42,9 @@ class ComplexityAnalyzer:
         # 2. Extract global loop and recurrence objects for backward compatibility
         loops = self.loop_analyzer.analyze(tree)
         recurrence_relations = self.recursion_analyzer.analyze(tree)
-        op_report = self.operation_analyzer.analyze(tree)
+        # File-wide operation diagnostics (each scope analysed on its own) for
+        # optimization suggestions; per-function costs come from CostComposer.
+        op_report = self.operation_analyzer.analyze_all_scopes(tree)
 
         has_recursion = len(recurrence_relations) > 0 or len(call_graph.recursion_components) > 0
         stats, structure = self.structure_analyzer.analyze(

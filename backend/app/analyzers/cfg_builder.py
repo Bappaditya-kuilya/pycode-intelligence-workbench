@@ -534,7 +534,7 @@ class CFGBuilder:
         stmts: List[ast.stmt],
         current_block: BasicBlock,
     ) -> Optional[BasicBlock]:
-        curr = current_block
+        curr: Optional[BasicBlock] = current_block
 
         for i, stmt in enumerate(stmts):
             if curr is None or curr.terminator_type in ("return", "raise", "break", "continue"):
@@ -638,15 +638,206 @@ class CFGBuilder:
                 curr = self._handle_try(stmt, curr)
 
             elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
-                self._add_limitation("PEP 634 match/case statements are deferred to Phase 1B.2")
-                self._record_decision("match_case", len(stmt.cases))
-                curr.add_statement(stmt)
+                curr = self._handle_match(stmt, curr)
 
             else:
                 self._inspect_statement_expressions(stmt)
                 curr.add_statement(stmt)
 
         return curr
+
+
+    @staticmethod
+    def _is_irrefutable_match_pattern(pattern: ast.pattern) -> bool:
+        """Return whether a match pattern is statically irrefutable.
+
+        Capture/wildcard patterns, aliases of irrefutable patterns, and OR
+        patterns containing an irrefutable alternative cannot fail to match.
+        Other pattern forms remain conservative because their shape/value
+        depends on the subject at runtime.
+        """
+        if isinstance(pattern, ast.MatchAs):
+            return (
+                pattern.pattern is None
+                or CFGBuilder._is_irrefutable_match_pattern(pattern.pattern)
+            )
+        if isinstance(pattern, ast.MatchOr):
+            return any(CFGBuilder._is_irrefutable_match_pattern(p) for p in pattern.patterns)
+        return False
+
+    def _handle_match(self, stmt: ast.Match, curr: BasicBlock) -> Optional[BasicBlock]:
+        """Build a conservative, source-ordered CFG for a PEP 634 match statement.
+
+        Decision convention: each refutable case contributes one binary
+        match_case decision; each guard contributes one match_guard decision.
+        An OR pattern is one case predicate (not one decision per alternative),
+        while an irrefutable capture/wildcard contributes no pattern-failure
+        decision. Guard-false flow continues with the next case. Pattern
+        matching and capture side effects are never executed.
+        """
+        self._add_limitation(
+            "Match pattern predicates are represented as opaque static tests; "
+            "runtime matching and capture side effects are not evaluated"
+        )
+
+        subject_text = ast.unparse(stmt.subject)
+        subject_block = self._create_block(
+            block_type="basic_block",
+            label=f"match subject: {subject_text}",
+            lineno=stmt.lineno,
+        )
+        subject_block.statements.append(copy.deepcopy(stmt.subject))
+        self._add_edge(curr.block_id, subject_block.block_id, edge_type="fallthrough")
+
+        join_block = self._create_block(
+            block_type="basic_block",
+            label="Match Join",
+            lineno=getattr(stmt, "end_lineno", stmt.lineno),
+        )
+
+        if not stmt.cases:
+            self._add_edge(subject_block.block_id, join_block.block_id, edge_type="fallthrough")
+            return join_block
+
+        supported_pattern_types = tuple(
+            pattern_type
+            for name in (
+                "MatchValue",
+                "MatchSingleton",
+                "MatchSequence",
+                "MatchMapping",
+                "MatchClass",
+                "MatchStar",
+                "MatchAs",
+                "MatchOr",
+            )
+            if (pattern_type := getattr(ast, name, None)) is not None
+        )
+        pattern_base = getattr(ast, "pattern", None)
+
+        # Pre-create pattern headers so every failure edge can point to the
+        # next case without depending on body-construction order.
+        pattern_blocks: List[BasicBlock] = []
+        irrefutable_patterns: List[bool] = []
+        for index, case in enumerate(stmt.cases, start=1):
+            pattern_text = ast.unparse(case.pattern)
+            pattern_block = self._create_block(
+                block_type="branch_header",
+                label=f"match case {index}: {pattern_text}",
+                lineno=getattr(case.pattern, "lineno", stmt.lineno),
+            )
+            pattern_block.statements.append(copy.deepcopy(case.pattern))
+            pattern_blocks.append(pattern_block)
+
+            is_irrefutable = self._is_irrefutable_match_pattern(case.pattern)
+            irrefutable_patterns.append(is_irrefutable)
+
+            if pattern_base is not None:
+                for node in ast.walk(case.pattern):
+                    if (
+                        isinstance(node, pattern_base)
+                        and not isinstance(node, supported_pattern_types)
+                    ):
+                        self._add_limitation(
+                            f"Unsupported match pattern form {type(node).__name__} "
+                            "is represented as an opaque case test"
+                        )
+
+        self._add_edge(subject_block.block_id, pattern_blocks[0].block_id, edge_type="fallthrough")
+
+        for index, (case, pattern_block, is_irrefutable) in enumerate(
+            zip(stmt.cases, pattern_blocks, irrefutable_patterns), start=1
+        ):
+            next_case_id = (
+                pattern_blocks[index].block_id
+                if index < len(pattern_blocks)
+                else join_block.block_id
+            )
+            case_body = self._create_block(
+                block_type="basic_block",
+                label=f"Match case {index} body",
+                lineno=getattr(case.pattern, "lineno", stmt.lineno),
+            )
+
+            if case.guard is not None:
+                self._record_decision("match_guard", 1)
+                guard_text = ast.unparse(case.guard)
+                if isinstance(case.guard, ast.BoolOp):
+                    guard_entry = self._build_boolean_expr(
+                        expr=copy.deepcopy(case.guard),
+                        true_target_id=case_body.block_id,
+                        false_target_id=next_case_id,
+                    )
+                    guard_entry.label = f"match guard {index}: {guard_text}"
+                    self._add_edge(
+                        pattern_block.block_id,
+                        guard_entry.block_id,
+                        edge_type="branch_true",
+                        label="Pattern matches",
+                    )
+                else:
+                    guard_block = self._create_block(
+                        block_type="branch_header",
+                        label=f"match guard {index}: {guard_text}",
+                        lineno=getattr(case.guard, "lineno", stmt.lineno),
+                    )
+                    guard_block.statements.append(copy.deepcopy(case.guard))
+                    self._add_edge(
+                        pattern_block.block_id,
+                        guard_block.block_id,
+                        edge_type="branch_true",
+                        label="Pattern matches",
+                    )
+                    self._add_edge(
+                        guard_block.block_id,
+                        case_body.block_id,
+                        edge_type="branch_true",
+                        label="Guard true",
+                    )
+                    self._add_edge(
+                        guard_block.block_id,
+                        next_case_id,
+                        edge_type="branch_false",
+                        label="Guard false; try next case",
+                    )
+
+                self._inspect_statement_expressions(ast.Expr(value=copy.deepcopy(case.guard)))
+            else:
+                self._add_edge(
+                    pattern_block.block_id,
+                    case_body.block_id,
+                    edge_type="branch_true",
+                    label="Pattern matches",
+                )
+
+            if not is_irrefutable:
+                self._record_decision("match_case", 1)
+                self._add_edge(
+                    pattern_block.block_id,
+                    next_case_id,
+                    edge_type="branch_false",
+                    label="Pattern does not match",
+                )
+
+            body_final = self._build_statements(case.body, current_block=case_body)
+            if (
+                body_final
+                and not body_final.is_unreachable
+                and body_final.terminator_type == "fallthrough"
+            ):
+                self._add_edge(
+                    body_final.block_id,
+                    join_block.block_id,
+                    edge_type="fallthrough",
+                    label=f"case {index} completes",
+                )
+
+        # If every case is irrefutable and every body terminates abruptly, the
+        # join has no predecessor. Returning None preserves dead-code handling
+        # for statements after the exhaustive match.
+        if not any(edge.target == join_block.block_id for edge in self.cfg.edges):
+            return None
+        return join_block
 
     def _inspect_statement_expressions(self, stmt: ast.stmt):
         """Scans for embedded comprehensions, chained comparisons, or yields within non-branching statements."""

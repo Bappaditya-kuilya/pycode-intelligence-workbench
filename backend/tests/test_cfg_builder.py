@@ -242,6 +242,173 @@ def partial_fn(nums):
         assert summary["provisional_average_cyclomatic_complexity"] == 3.0  # partial_fn only
 
 
+
+class TestMatchCaseControlFlow:
+    """Verifies conservative CFG topology for PEP 634 match/case statements."""
+
+    def test_supported_pattern_kinds_chain_to_next_case_and_share_join(self):
+        code = """\
+def classify(value):
+    match value:
+        case 1:
+            result = "one"
+        case None:
+            result = "none"
+        case 2 | 3:
+            result = "small"
+        case [head, *tail]:
+            result = head
+        case {"key": item, **rest}:
+            result = item
+        case Point(x, y):
+            result = x + y
+        case _:
+            result = None
+    return result
+"""
+        tree = ast.parse(code)
+        before = ast.dump(tree, include_attributes=True)
+        cfg = CFGBuilder.build_all(tree)["classify@1"]
+
+        pattern_blocks = [
+            block for block in cfg.nodes.values()
+            if block.block_type == "branch_header" and block.label.startswith("match case ")
+        ]
+        assert len(pattern_blocks) == 7
+        assert any(block.label.endswith(": 1") for block in pattern_blocks)
+        assert any(block.label.endswith(": None") for block in pattern_blocks)
+        assert any(block.label.endswith(": _") for block in pattern_blocks)
+        assert "match subject: value" in [block.label for block in cfg.nodes.values()]
+        assert any("2 | 3" in block.label for block in pattern_blocks)
+        assert any("[head, *tail]" in block.label for block in pattern_blocks)
+        assert any(
+            "key" in block.label and "**rest" in block.label
+            for block in pattern_blocks
+        )
+        assert any("Point(x, y)" in block.label for block in pattern_blocks)
+
+        for index, block in enumerate(pattern_blocks):
+            outgoing = [edge for edge in cfg.edges if edge.source == block.block_id]
+            assert sum(edge.edge_type == "branch_true" for edge in outgoing) == 1
+            false_edges = [edge for edge in outgoing if edge.edge_type == "branch_false"]
+            if index < len(pattern_blocks) - 1:
+                assert len(false_edges) == 1
+                assert false_edges[0].target == pattern_blocks[index + 1].block_id
+            else:
+                # The final wildcard is irrefutable and has no pattern-failure edge.
+                assert false_edges == []
+
+        assert cfg.decision_points == {"match_case": 6}
+        assert cfg.cyclomatic_status == "PARTIAL"
+        assert any("opaque static tests" in item for item in cfg.limitations)
+        join = next(block for block in cfg.nodes.values() if block.label == "Match Join")
+        assert sum(edge.target == join.block_id for edge in cfg.edges) == 7
+        assert ast.dump(tree, include_attributes=True) == before
+
+        # Rebuilding the same immutable AST yields deterministic node and edge order.
+        second = CFGBuilder.build_all(tree)["classify@1"]
+        assert list(cfg.nodes) == list(second.nodes)
+        assert [edge.to_dict() for edge in cfg.edges] == [edge.to_dict() for edge in second.edges]
+
+    def test_guard_false_edge_retries_next_case_and_counts_guard(self):
+        code = """\
+def guarded(value, allowed, enabled):
+    match value:
+        case {"kind": kind} if allowed and enabled:
+            return kind
+        case _:
+            return None
+"""
+        cfg = CFGBuilder.build_all(ast.parse(code))["guarded@1"]
+
+        pattern = next(
+            block for block in cfg.nodes.values()
+            if block.label.startswith("match case 1:")
+        )
+        wildcard = next(
+            block for block in cfg.nodes.values()
+            if block.label.startswith("match case 2:")
+        )
+        guard = next(
+            block for block in cfg.nodes.values()
+            if block.label.startswith("match guard 1:")
+        )
+
+        assert any(
+            edge.source == pattern.block_id
+            and edge.target == guard.block_id
+            and edge.edge_type == "branch_true"
+            for edge in cfg.edges
+        )
+        assert any(
+            edge.source == guard.block_id
+            and edge.target == wildcard.block_id
+            and edge.edge_type == "branch_false"
+            for edge in cfg.edges
+        )
+        assert cfg.decision_points == {"match_guard": 1, "and": 1, "match_case": 1}
+        assert cfg.decision_cyclomatic == 4
+
+    def test_non_exhaustive_match_keeps_unmatched_path_to_join(self):
+        code = """\
+def maybe_match(value):
+    match value:
+        case 1:
+            result = True
+    return result
+"""
+        cfg = CFGBuilder.build_all(ast.parse(code))["maybe_match@1"]
+        pattern = next(
+            block for block in cfg.nodes.values()
+            if block.label.startswith("match case 1:")
+        )
+        join = next(block for block in cfg.nodes.values() if block.label == "Match Join")
+
+        assert any(
+            edge.source == pattern.block_id
+            and edge.target == join.block_id
+            and edge.edge_type == "branch_false"
+            for edge in cfg.edges
+        )
+        assert any(
+            edge.target == join.block_id and edge.edge_type == "fallthrough"
+            for edge in cfg.edges
+        )
+        assert cfg.decision_points == {"match_case": 1}
+        assert cfg.decision_cyclomatic == 2
+
+    def test_break_return_and_raise_inside_cases_keep_existing_transfers(self):
+        code = """\
+def transfer(value):
+    while value:
+        match value:
+            case "break":
+                break
+            case "return":
+                return 1
+            case "raise":
+                raise RuntimeError()
+            case _:
+                value = False
+    return 0
+"""
+        tree = ast.parse(code)
+        before = ast.dump(tree, include_attributes=True)
+        cfg = CFGBuilder.build_all(tree)["transfer@1"]
+
+        break_edges = [edge for edge in cfg.edges if edge.edge_type == "break"]
+        return_edges = [edge for edge in cfg.edges if edge.edge_type == "return"]
+        raise_edges = [edge for edge in cfg.edges if edge.edge_type == "raise"]
+
+        assert len(break_edges) == 1
+        assert cfg.nodes[break_edges[0].target].label == "Loop Exit Join"
+        assert len(return_edges) == 2
+        assert all(edge.target == cfg.exit_id for edge in return_edges)
+        assert len(raise_edges) == 1
+        assert raise_edges[0].target == cfg.exit_id
+        assert ast.dump(tree, include_attributes=True) == before
+
+
 class TestCFGClosureAudit:
     """Verifies Phase 1B.1 closure audit requirements: temporary isolation, scope types, and error boundaries."""
 

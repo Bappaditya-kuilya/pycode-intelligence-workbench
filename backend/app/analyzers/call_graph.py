@@ -1,6 +1,6 @@
 import ast
 from typing import Dict, Any, Iterator, List, Optional, Set, Tuple
-from app.analyzers.function_index import FunctionIndex, FunctionInfo
+from app.analyzers.function_index import FunctionIndex, FunctionInfo, _function_annotations, _immediately_invoked_lambdas
 
 BUILTIN_CONTAINER_METHODS: Set[str] = {
     "append", "extend", "pop", "insert", "remove", "clear",
@@ -126,6 +126,9 @@ class CallGraph:
     def _extract_calls_from_scope(self, caller_id: str, statements: List[ast.stmt]):
         """Walks statements within a function or module scope, tracking loop nesting and call sites."""
         loop_stack: List[ast.AST] = []
+        # Lambdas whose body runs right away (see function_index); all other
+        # lambda bodies are deferred and their calls are not this scope's.
+        immediate_lambdas: Set[int] = set()
         parent_stack: List[ast.AST] = []
 
         caller_info = self.index.functions.get(caller_id)
@@ -197,6 +200,9 @@ class CallGraph:
                         self.visit(dec)
                 for d in node.args.defaults + [kd for kd in node.args.kw_defaults if kd]:
                     self.visit(d)
+                if self.outer.index.eager_annotations:
+                    for ann in _function_annotations(node):
+                        self.visit(ann)
                 # Function body is deferred, so do not visit node.body here
 
             def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef):
@@ -215,10 +221,31 @@ class CallGraph:
                         self.visit(dec)
                 for d in node.args.defaults + [kd for kd in node.args.kw_defaults if kd]:
                     self.visit(d)
+                if self.outer.index.eager_annotations:
+                    for ann in _function_annotations(node):
+                        self.visit(ann)
                 # Async function body is deferred, so do not visit node.body here
 
             def visit_ClassDef(self, node: ast.ClassDef):
                 pass
+
+            def visit_Lambda(self, node: ast.Lambda):
+                # Defaults run when the lambda is created; the body only when
+                # it is invoked, which is recognised for (lambda: ...)() and
+                # key= callbacks of sorted/min/max/.sort.
+                for d in node.args.defaults + [kd for kd in node.args.kw_defaults if kd]:
+                    self.visit(d)
+                if id(node) in immediate_lambdas:
+                    self.visit(node.body)
+
+            def visit_AnnAssign(self, node: ast.AnnAssign):
+                self.visit(node.target)
+                # Local variable annotations never run; module-level ones run
+                # unless annotations are postponed.
+                if caller_id == "<module>" and self.outer.index.eager_annotations:
+                    self.visit(node.annotation)
+                if node.value is not None:
+                    self.visit(node.value)
 
             def visit_Attribute(self, node: ast.Attribute):
                 # Check if this attribute access is a property getter invocation (not a method call)
@@ -251,6 +278,7 @@ class CallGraph:
                 self.generic_visit(node)
 
             def visit_Call(self, node: ast.Call):
+                immediate_lambdas.update(id(lam) for lam in _immediately_invoked_lambdas(node))
                 callee_info, unresolved_reason = self.outer.index.resolve_call(caller_id, node)
                 callee_name = self.outer._extract_callee_name(node.func)
 
