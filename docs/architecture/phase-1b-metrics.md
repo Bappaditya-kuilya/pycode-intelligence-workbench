@@ -110,6 +110,28 @@ A scope's output must retain the status/limitations accompanying the score:
 
 Partial support must never be disguised as complete CFG semantics. Static reachability is not runtime test coverage.
 
+
+### Match/case CFG convention
+
+A `match` subject is represented once in a subject block. Each case has a source-ordered
+pattern-test block: a successful pattern edge enters that case (or its guard), while a
+failed pattern edge tries the next case. A guard has a true edge to its body and a false
+edge to the next case. Case bodies that fall through converge at a shared match join;
+`return`, `raise`, `break` and `continue` retain their existing abrupt-transfer edges.
+
+The decision inventory uses an explicit convention: each refutable case contributes
+one `match_case` decision, each guard contributes one `match_guard` decision, and an
+OR pattern counts as one case predicate rather than one decision per alternative. An
+irrefutable capture or wildcard has no pattern-failure edge and contributes no
+`match_case` decision. The decision score remains `M_decision = 1 + sum(pi_i)`.
+
+Pattern tests are opaque static predicates. The CFG does not evaluate subject
+expressions, resolve dynamic value/class patterns, execute user-defined matching
+behavior, or model capture side effects. Such scopes therefore retain a `PARTIAL`
+status and a diagnostic limitation; the edges describe possible structural transfers,
+not observed runtime paths. Unknown future pattern AST forms are explicitly reported
+as opaque unsupported pattern forms.
+
 ## 7. Correlation contract
 
 Exactly five dimensions are approved:

@@ -233,6 +233,26 @@ Recursive call structures are discovered by `RecursionAnalyzer` (`backend/app/an
 
 `OperationAnalyzer` (`backend/app/analyzers/operation_analyzer.py`) and `CostComposer` (`backend/app/analyzers/cost_composer.py`) model standard library operation costs and flag algorithmic performance anti-patterns.
 
+**Per-scope analysis (execution-time semantics).** Each function's operations, allocations, loop flags and comprehensions are collected only from code that runs when that function's body runs. The module's are collected only from code that runs at module level. The operation scans use `iter_execution_nodes()` from `function_index.py`, and the call-graph visitor applies the same rules:
+
+| Construct | Charged to the enclosing scope? |
+|---|---|
+| Nested `def` / `async def` **body** | No. It runs only when called and is analysed as its own scope. Callers are charged through a resolved call edge, e.g. `Sequential call to 'helper' (O(n log n))`. |
+| Decorators and default values of a nested `def` | Yes. They run when the `def` statement executes. |
+| Parameter and return **annotations** of a `def` (nested or top-level) | Yes, when annotations are evaluated eagerly: Python 3.11–3.13 without `from __future__ import annotations`. No under PEP 563 (`from __future__ import annotations`) or Python 3.14+ (PEP 649). See `annotations_evaluated_eagerly()`. |
+| Variable annotations (`x: T = v`) | At module and class scope, only when annotations are eager. Local variable annotations never run. |
+| Nested `class` **body** | Yes. It runs when the `class` statement executes, together with its decorators, bases and keywords. |
+| Method bodies inside a class | No (deferred like any `def`). |
+| Lambda default values | Yes. They run when the lambda is created. |
+| Lambda **body** | Only when the lambda is invoked in a recognised way: called immediately (`(lambda: ...)()`), or passed as `key=` to `sorted`/`min`/`max`/`.sort()`. Otherwise it is deferred. |
+| `key=` callback **repetition** | A `key=` lambda runs once per element of the input. With an O(1) body, the total is O(n), which the call already dominates, so the result stays `COMPLETE`. With any other work, the per-element cost has no established size relationship. In that case the known cost is kept as a lower bound, a `callback_repetition` unresolved cost explains why, and the analysis is marked `PARTIAL`. A complete `O(n log n)` result is never reported in that case. |
+
+For top-level functions, `FunctionIndex` adds eager annotation expressions that contain calls to `module_statements`, as it already does for decorators and default values. Their calls are therefore composed into the module scope, for example `def endpoint(data: prepare())` composes `Sequential call to 'prepare'`.
+
+A deferred lambda whose body does cost-relevant work (an operation, an allocation, a comprehension, or a call that is not a known O(1) built-in) is reported conservatively, not assumed. It appears in the function's `unresolved_costs` with `context: "deferred_callback"` and a reason naming the line and the work, and it marks the analysis `PARTIAL`. Calls inside a deferred lambda body are not call-graph edges of the enclosing scope.
+
+The file-wide optimization suggestions come from `OperationAnalyzer.analyze_all_scopes()`. It analyses every scope separately and merges the results, so each scope's hints are reported exactly once.
+
 ### 7.1 Built-in Function and Container Method Cost Models
 
 ```python

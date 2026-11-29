@@ -1,4 +1,6 @@
 import ast
+import sys
+from collections import deque
 from typing import Dict, Any, Iterator, List, Optional, Set, Tuple
 
 # ``except*`` (ast.TryStar) only exists on Python 3.11+.
@@ -47,6 +49,126 @@ def iter_scope_nodes(statements: List[ast.stmt]) -> Iterator[ast.AST]:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             continue
         stack.extend(reversed(list(ast.iter_child_nodes(node))))
+
+
+# Built-ins / list methods that call a ``key=`` callback while they run.
+IMMEDIATE_KEY_CALLBACK_FUNCTIONS = frozenset({"sorted", "min", "max"})
+IMMEDIATE_KEY_CALLBACK_METHODS = frozenset({"sort"})
+
+
+def has_future_annotations(tree: ast.AST) -> bool:
+    """True if ``tree`` is a module with ``from __future__ import annotations``."""
+    if not isinstance(tree, ast.Module):
+        return False
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "__future__":
+            if any(alias.name == "annotations" for alias in stmt.names):
+                return True
+    return False
+
+
+def annotations_evaluated_eagerly(tree: ast.AST, python_version: Tuple[int, int] = None) -> bool:
+    """Whether annotations in ``tree`` run when their definition executes.
+
+    Python 3.11-3.13 evaluate function parameter/return annotations and
+    module/class variable annotations eagerly, unless the module uses
+    ``from __future__ import annotations`` (PEP 563). From Python 3.14
+    annotations are evaluated lazily (PEP 649). The analyzer models the
+    interpreter it runs on unless ``python_version`` is given.
+    """
+    if has_future_annotations(tree):
+        return False
+    version = tuple(python_version or sys.version_info[:2])
+    return version < (3, 14)
+
+
+def _function_annotations(node) -> List[ast.AST]:
+    args = node.args
+    params = list(getattr(args, "posonlyargs", [])) + list(args.args) + list(args.kwonlyargs)
+    params += [a for a in (args.vararg, args.kwarg) if a is not None]
+    annotations = [a.annotation for a in params if a.annotation is not None]
+    if node.returns is not None:
+        annotations.append(node.returns)
+    return annotations
+
+
+def _immediately_invoked_lambdas(call: ast.Call) -> List[ast.Lambda]:
+    """Lambdas whose body runs while ``call`` executes.
+
+    Recognised: ``(lambda: ...)()`` and a ``key=`` lambda passed to
+    ``sorted``/``min``/``max`` or ``.sort()``. Any other lambda is deferred.
+    """
+    found = []
+    if isinstance(call.func, ast.Lambda):
+        found.append(call.func)
+    func = call.func
+    takes_key = (
+        (isinstance(func, ast.Name) and func.id in IMMEDIATE_KEY_CALLBACK_FUNCTIONS)
+        or (isinstance(func, ast.Attribute) and func.attr in IMMEDIATE_KEY_CALLBACK_METHODS)
+    )
+    if takes_key:
+        found.extend(kw.value for kw in call.keywords if kw.arg == "key" and isinstance(kw.value, ast.Lambda))
+    return found
+
+
+def iter_execution_nodes(
+    nodes,
+    *,
+    scope: str = "function",
+    eager_annotations: bool = True,
+    deferred_lambdas: Optional[List[ast.Lambda]] = None,
+) -> Iterator[ast.AST]:
+    """Breadth-first walk (like ``ast.walk``) over code that runs in this scope.
+
+    ``scope`` is the kind of scope ``nodes`` belong to (``"module"``,
+    ``"function"`` or ``"class"``); it decides whether variable annotations run.
+
+    - Nested ``def``/``async def`` bodies are deferred until the function is
+      called (and analysed as their own scope), so they are skipped. Their
+      definition-time expressions run here: decorators, default values and,
+      when ``eager_annotations`` is true, parameter and return annotations.
+    - Class bodies run when the ``class`` statement executes, so their
+      statements are walked (in class scope), together with decorators, bases
+      and keywords. Methods inside them are deferred like any ``def``.
+    - Lambda bodies are deferred: only default values run at creation. The
+      body is walked only when the lambda is recognisably invoked right away
+      (see ``_immediately_invoked_lambdas``). Other lambdas are appended to
+      ``deferred_lambdas`` if a list is given.
+    - Variable annotations (``x: T = v``) run only at module and class scope,
+      and only when ``eager_annotations`` is true; local ones never run.
+    """
+    queue = deque((node, scope) for node in nodes)
+    immediate: Set[int] = set()
+    while queue:
+        node, kind = queue.popleft()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            children = list(node.decorator_list) + list(node.args.defaults)
+            children += [d for d in node.args.kw_defaults if d is not None]
+            if eager_annotations:
+                children += _function_annotations(node)
+            queue.extend((child, kind) for child in children)
+        elif isinstance(node, ast.ClassDef):
+            header = list(node.decorator_list) + list(node.bases) + [kw.value for kw in node.keywords]
+            queue.extend((child, kind) for child in header)
+            queue.extend((stmt, "class") for stmt in node.body)
+        elif isinstance(node, ast.Lambda):
+            children = list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]
+            if id(node) in immediate:
+                children.append(node.body)
+            elif deferred_lambdas is not None:
+                deferred_lambdas.append(node)
+            queue.extend((child, kind) for child in children)
+        elif isinstance(node, ast.AnnAssign):
+            keep_annotation = eager_annotations and kind in ("module", "class")
+            queue.extend(
+                (child, kind) for child in ast.iter_child_nodes(node)
+                if keep_annotation or child is not node.annotation
+            )
+        else:
+            if isinstance(node, ast.Call):
+                immediate.update(id(lam) for lam in _immediately_invoked_lambdas(node))
+            queue.extend((child, kind) for child in ast.iter_child_nodes(node))
 
 
 class FunctionInfo:
@@ -127,6 +249,8 @@ class FunctionIndex:
         self.module_statements: List[ast.stmt] = []
         self.has_executable_module_code: bool = False
         self.module_func: Optional[FunctionInfo] = None
+        # Whether annotations run at definition time (see annotations_evaluated_eagerly).
+        self.eager_annotations: bool = True
 
     @classmethod
     def from_ast(cls, tree: ast.AST) -> "FunctionIndex":
@@ -137,6 +261,8 @@ class FunctionIndex:
     def _build(self, tree: ast.AST):
         if not isinstance(tree, ast.Module):
             return
+
+        self.eager_annotations = annotations_evaluated_eagerly(tree)
 
         # 1. Create top-level module pseudo-function
         module_id = "<module>"
@@ -169,6 +295,13 @@ class FunctionIndex:
                         if dec_name not in ("staticmethod", "classmethod", "property", "cache", "lru_cache"):
                             self.has_executable_module_code = True
                             executable_stmts.append(ast.Expr(value=dec))
+                # Parameter and return annotations also run when the def
+                # executes, unless annotations are postponed (PEP 563/649).
+                if self.eager_annotations:
+                    for ann in _function_annotations(stmt):
+                        if any(isinstance(n, ast.Call) for n in ast.walk(ann)):
+                            self.has_executable_module_code = True
+                            executable_stmts.append(ast.Expr(value=ann))
                 continue
             if isinstance(stmt, ast.ClassDef):
                 continue

@@ -194,8 +194,14 @@ def match_test(status):
         cfg = cfgs["match_test@2"]
 
         assert cfg.cyclomatic_status == "PARTIAL"
-        assert "PEP 634 match/case statements are deferred to Phase 1B.2" in cfg.limitations
-        assert cfg.decision_points == {"match_case": 3}
+        assert any("opaque static tests" in item for item in cfg.limitations)
+        # Each refutable case contributes one decision; the final wildcard is irrefutable.
+        assert cfg.decision_points == {"match_case": 2}
+        assert cfg.decision_cyclomatic == 3
+        assert cfg.graph_cyclomatic == 3
+        assert cfg.cyclomatic_complexity == 3
+        assert cfg.cyclomatic_discrepancy == 0
+        assert cfg.risk_rank is None
 
     def test_unsupported_status_contract(self):
         builder = CFGBuilder(scope_id="unsupported_fn@1", name="unsupported_fn", scope_type="function")
