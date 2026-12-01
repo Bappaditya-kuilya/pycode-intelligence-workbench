@@ -45,6 +45,10 @@ describe('Workflow Integration & Security Contract Tests', () => {
     assert.match(labeler, /workflow_dispatch:/);
     assert.match(labeler, /node \.github\/scripts\/pr-labeler\.mjs/);
     assert.match(labeler, /ref:\s*\$\{\{\s*github\.base_ref\s*\|\|\s*github\.event\.repository\.default_branch\s*\}\}/);
+    assert.match(labeler, /pull-requests:\s*write/);
+    assert.match(policy, /permissions:\s*contents:\s*read\s*pull-requests:\s*read/);
+    assert.match(policy, /label-pr:[\s\S]*?permissions:[\s\S]*?pull-requests:\s*write/);
+    assert.match(policy, /validate-policy:[\s\S]*?permissions:[\s\S]*?pull-requests:\s*read/);
 
     for (const action of ['opened', 'synchronize', 'reopened', 'edited', 'ready_for_review', 'labeled', 'unlabeled']) {
       assert.match(policy, new RegExp(`-\\s*${action}\\b`), `Missing pull_request_target trigger type: ${action}`);

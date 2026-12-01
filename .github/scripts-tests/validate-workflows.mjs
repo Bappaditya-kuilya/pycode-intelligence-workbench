@@ -128,13 +128,13 @@ function validateWorkflows() {
       const hasDispatch = content.includes('workflow_dispatch:');
       const hasBaseCheckout = content.includes('ref: ${{ github.base_ref || github.event.repository.default_branch }}');
       const hasIssuesWrite = /issues:\s*write/.test(content);
-      const hasPullRequestsRead = /pull-requests:\s*read/.test(content);
+      const hasPullRequestsWrite = /pull-requests:\s*write/.test(content);
       const runsLabelerScript = content.includes('node .github/scripts/pr-labeler.mjs');
 
-      if (hasWorkflowCall && hasDispatch && hasBaseCheckout && hasIssuesWrite && hasPullRequestsRead && runsLabelerScript) {
+      if (hasWorkflowCall && hasDispatch && hasBaseCheckout && hasIssuesWrite && hasPullRequestsWrite && runsLabelerScript) {
         console.log(`  ✔ Reusable PR labeler workflow (workflow_call/dispatch, base checkout, pr-labeler.mjs) verified`);
       } else {
-        console.error(`  ❌ pull-request-labeler.yml must support workflow_call & workflow_dispatch, check out trusted base ref, declare issues: write & pull-requests: read, and run pr-labeler.mjs!`);
+        console.error(`  ❌ pull-request-labeler.yml must support workflow_call & workflow_dispatch, check out trusted base ref, declare issues: write & pull-requests: write, and run pr-labeler.mjs!`);
         hasErrors = true;
       }
     }
