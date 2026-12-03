@@ -225,19 +225,19 @@ class _TryContext:
 class _CleanupContext:
     def __init__(
         self,
-        cleanup_block_id: str,
         loop_depth: int,
         edge_type: str = "finally_cleanup",
     ):
-        self.cleanup_block_id = cleanup_block_id
         self.loop_depth = loop_depth
         self.edge_type = edge_type
-        self.pending_transfers: List[Tuple[str, str, str]] = []
+        # Maps (edge_type, target_id, label) -> list of source block_ids
+        self.pending_transfers: Dict[Tuple[str, str, str], List[str]] = {}
 
-    def add_pending(self, edge_type: str, target_id: str, label: str) -> None:
-        item = (edge_type, target_id, label)
-        if item not in self.pending_transfers:
-            self.pending_transfers.append(item)
+    def add_pending(self, source_block_id: str, edge_type: str, target_id: str, label: str) -> None:
+        key = (edge_type, target_id, label)
+        sources = self.pending_transfers.setdefault(key, [])
+        if source_block_id not in sources:
+            sources.append(source_block_id)
 
 
 class CFGBuilder:
@@ -891,32 +891,42 @@ class CFGBuilder:
     ) -> None:
         ctx = self._active_cleanup_for_transfer(is_loop_transfer)
         if ctx is not None:
-            self._add_edge(
-                curr.block_id,
-                ctx.cleanup_block_id,
-                edge_type=ctx.edge_type,
-                label=f"{label} -> cleanup",
-            )
-            ctx.add_pending(edge_type, target_id, label)
+            ctx.add_pending(curr.block_id, edge_type, target_id, label)
         else:
             self._add_edge(curr.block_id, target_id, edge_type=edge_type, label=label)
 
-    def _finalize_cleanup_transfers(
+    def _emit_specialized_cleanups(
         self,
-        fin_final: Optional[BasicBlock],
         cleanup_ctx: _CleanupContext,
+        block_type: str,
+        label_prefix: str,
+        body_stmts: Optional[List[ast.stmt]] = None,
     ) -> None:
-        if not fin_final or fin_final.is_unreachable or fin_final.terminator_type != "fallthrough":
-            return
-        for edge_type, target_id, label in cleanup_ctx.pending_transfers:
-            is_loop_transfer = edge_type in ("break", "continue")
-            self._route_abrupt_transfer(
-                fin_final,
-                edge_type=edge_type,
-                target_id=target_id,
-                label=label,
-                is_loop_transfer=is_loop_transfer,
+        for (edge_type, target_id, label), source_ids in cleanup_ctx.pending_transfers.items():
+            abrupt_cleanup = self._create_block(
+                block_type=block_type,
+                label=f"{label_prefix} ({label})",
             )
+            for src_id in source_ids:
+                self._add_edge(
+                    src_id,
+                    abrupt_cleanup.block_id,
+                    edge_type=cleanup_ctx.edge_type,
+                    label=f"{label} -> cleanup",
+                )
+            fin_final = (
+                self._build_statements(body_stmts, current_block=abrupt_cleanup)
+                if body_stmts
+                else abrupt_cleanup
+            )
+            if fin_final and not fin_final.is_unreachable and fin_final.terminator_type == "fallthrough":
+                self._route_abrupt_transfer(
+                    fin_final,
+                    edge_type=edge_type,
+                    target_id=target_id,
+                    label=label,
+                    is_loop_transfer=(edge_type in ("break", "continue")),
+                )
 
     def _handle_return(self, stmt: ast.Return, curr: BasicBlock) -> BasicBlock:
         self._inspect_statement_expressions(stmt)
@@ -1197,12 +1207,12 @@ class CFGBuilder:
         self._add_edge(curr.block_id, with_header.block_id, edge_type="fallthrough")
 
         cleanup_label = "AsyncWith Cleanup" if is_async else "With Cleanup"
-        cleanup_block = self._create_block(block_type="basic_block", label=cleanup_label)
-        cleanup_ctx = _CleanupContext(cleanup_block.block_id, len(self.loop_stack), edge_type="with_cleanup")
+        cleanup_ctx = _CleanupContext(len(self.loop_stack), edge_type="with_cleanup")
         self.cleanup_stack.append(cleanup_ctx)
         body_final = self._build_statements(stmt.body, current_block=with_header)
         self.cleanup_stack.pop()
 
+        cleanup_block = self._create_block(block_type="basic_block", label=cleanup_label)
         if body_final and not body_final.is_unreachable and body_final.terminator_type == "fallthrough":
             self._add_edge(body_final.block_id, cleanup_block.block_id, edge_type="fallthrough")
 
@@ -1211,7 +1221,11 @@ class CFGBuilder:
                 "Context-manager __exit__/__aexit__ exception suppression cannot be statically proven without execution"
             )
 
-        self._finalize_cleanup_transfers(cleanup_block, cleanup_ctx)
+        self._emit_specialized_cleanups(
+            cleanup_ctx,
+            block_type="basic_block",
+            label_prefix=cleanup_label,
+        )
         return cleanup_block
 
     def _handle_try(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
@@ -1234,7 +1248,7 @@ class CFGBuilder:
 
         self.try_stack.append(_TryContext([h.block_id for h in handler_blocks], finally_block.block_id if stmt.finalbody else None))
         cleanup_ctx = (
-            _CleanupContext(finally_block.block_id, len(self.loop_stack), edge_type="finally_cleanup")
+            _CleanupContext(len(self.loop_stack), edge_type="finally_cleanup")
             if stmt.finalbody
             else None
         )
@@ -1267,7 +1281,12 @@ class CFGBuilder:
             if fin_final and not fin_final.is_unreachable and fin_final.terminator_type == "fallthrough":
                 self._add_edge(fin_final.block_id, join_block.block_id, edge_type="fallthrough")
             if cleanup_ctx is not None:
-                self._finalize_cleanup_transfers(fin_final, cleanup_ctx)
+                self._emit_specialized_cleanups(
+                    cleanup_ctx,
+                    block_type="finally_block",
+                    label_prefix="Finally",
+                    body_stmts=stmt.finalbody,
+                )
 
         return join_block
 

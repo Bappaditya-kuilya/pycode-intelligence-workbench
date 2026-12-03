@@ -638,6 +638,20 @@ def f(a, b):
         assert cfg.decision_points == {"or": 1, "assert": 1}
 
 
+    @staticmethod
+    def _reachable_from(cfg, start_id: str) -> set:
+        visited = set()
+        queue = [start_id]
+        while queue:
+            curr = queue.pop(0)
+            if curr in visited:
+                continue
+            visited.add(curr)
+            for edge in cfg.edges:
+                if edge.source == curr and edge.target not in visited:
+                    queue.append(edge.target)
+        return visited
+
     def test_try_finally_routes_return_and_raise_through_finally(self):
         code = """
 def f(x):
@@ -647,6 +661,7 @@ def f(x):
         return x
     finally:
         cleanup()
+    after_try()
 """
         tree = ast.parse(code)
         before_dump = ast.dump(tree)
@@ -654,16 +669,26 @@ def f(x):
         assert ast.dump(tree) == before_dump
 
         cfg = cfgs["f@2"]
-        finally_blocks = [b for b in cfg.nodes.values() if b.block_type == "finally_block"]
-        assert len(finally_blocks) == 1
-        fin_id = finally_blocks[0].block_id
+        fin_return = [b for b in cfg.nodes.values() if b.label == "Finally (return)"]
+        fin_raise = [b for b in cfg.nodes.values() if b.label == "Finally (raise (unhandled))"]
+        assert len(fin_return) == 1
+        assert len(fin_raise) == 1
 
-        cleanup_edges = [e for e in cfg.edges if e.target == fin_id and e.edge_type == "finally_cleanup"]
-        assert len(cleanup_edges) >= 2
+        assert any(
+            e.source == fin_return[0].block_id and e.target == cfg.exit_id and e.edge_type == "return"
+            for e in cfg.edges
+        )
+        assert any(
+            e.source == fin_raise[0].block_id and e.target == cfg.exit_id and e.edge_type == "raise"
+            for e in cfg.edges
+        )
 
-        outgoing_from_fin = [e for e in cfg.edges if e.source == fin_id]
-        assert any(e.target == cfg.exit_id and e.edge_type == "return" for e in outgoing_from_fin)
-        assert any(e.target == cfg.exit_id and e.edge_type == "raise" for e in outgoing_from_fin)
+        # Impossible continuation path check: Try Join must NOT be reachable from specialized abrupt finally blocks
+        join_blocks = [b for b in cfg.nodes.values() if b.label == "Try Join"]
+        assert len(join_blocks) == 1
+        join_id = join_blocks[0].block_id
+        assert join_id not in self._reachable_from(cfg, fin_return[0].block_id)
+        assert join_id not in self._reachable_from(cfg, fin_raise[0].block_id)
 
     def test_try_finally_routes_break_and_continue_in_loop(self):
         code = """
@@ -682,13 +707,18 @@ def loop_try(items):
         cfgs = CFGBuilder.build_all(tree)
         cfg = cfgs["loop_try@2"]
 
-        finally_blocks = [b for b in cfg.nodes.values() if b.block_type == "finally_block"]
-        assert len(finally_blocks) == 1
-        fin_id = finally_blocks[0].block_id
+        fin_continue = [b for b in cfg.nodes.values() if b.label == "Finally (continue)"]
+        fin_break = [b for b in cfg.nodes.values() if b.label == "Finally (break)"]
+        assert len(fin_continue) == 1
+        assert len(fin_break) == 1
 
-        outgoing_from_fin = [e for e in cfg.edges if e.source == fin_id]
-        assert any(e.edge_type == "continue" for e in outgoing_from_fin)
-        assert any(e.edge_type == "break" for e in outgoing_from_fin)
+        assert any(e.source == fin_continue[0].block_id and e.edge_type == "continue" for e in cfg.edges)
+        assert any(e.source == fin_break[0].block_id and e.edge_type == "break" for e in cfg.edges)
+
+        join_blocks = [b for b in cfg.nodes.values() if b.label == "Try Join"]
+        assert len(join_blocks) == 1
+        join_id = join_blocks[0].block_id
+        assert join_id not in self._reachable_from(cfg, fin_break[0].block_id)
 
     def test_nested_try_finally_chains_cleanup_in_order(self):
         code = """
@@ -705,9 +735,9 @@ def nested(x):
         cfgs = CFGBuilder.build_all(tree)
         cfg = cfgs["nested@2"]
 
-        finally_blocks = [b for b in cfg.nodes.values() if b.block_type == "finally_block"]
-        assert len(finally_blocks) == 2
-        outer_fin, inner_fin = finally_blocks[0], finally_blocks[1]
+        fin_returns = [b for b in cfg.nodes.values() if b.label == "Finally (return)"]
+        assert len(fin_returns) == 2
+        inner_fin, outer_fin = fin_returns[0], fin_returns[1]
 
         assert any(
             e.source == inner_fin.block_id and e.target == outer_fin.block_id and e.edge_type == "finally_cleanup"
@@ -718,7 +748,7 @@ def nested(x):
             for e in cfg.edges
         )
 
-    def test_finally_return_overrides_pending_break(self):
+    def test_finally_return_and_raise_override_pending_transfers(self):
         code = """
 def override_break(items):
     for item in items:
@@ -727,19 +757,29 @@ def override_break(items):
         finally:
             return 99
     return 0
+
+def override_raise(x):
+    try:
+        return x
+    finally:
+        raise RuntimeError("override")
 """
         tree = ast.parse(code)
         cfgs = CFGBuilder.build_all(tree)
-        cfg = cfgs["override_break@2"]
 
-        finally_blocks = [b for b in cfg.nodes.values() if b.block_type == "finally_block"]
-        assert len(finally_blocks) == 1
-        fin_id = finally_blocks[0].block_id
+        cfg_break = cfgs["override_break@2"]
+        fin_break = [b for b in cfg_break.nodes.values() if b.label == "Finally (break)"]
+        assert len(fin_break) == 1
+        outgoing_break = [e for e in cfg_break.edges if e.source == fin_break[0].block_id]
+        assert any(e.target == cfg_break.exit_id and e.edge_type == "return" for e in outgoing_break)
+        assert not any(e.edge_type == "break" for e in outgoing_break)
 
-        outgoing_from_fin = [e for e in cfg.edges if e.source == fin_id]
-        assert any(e.target == cfg.exit_id and e.edge_type == "return" for e in outgoing_from_fin)
-        assert not any(e.edge_type == "break" for e in outgoing_from_fin)
-
+        cfg_raise = cfgs["override_raise@10"]
+        fin_ret = [b for b in cfg_raise.nodes.values() if b.label == "Finally (return)"]
+        assert len(fin_ret) == 1
+        outgoing_raise = [e for e in cfg_raise.edges if e.source == fin_ret[0].block_id]
+        assert any(e.target == cfg_raise.exit_id and e.edge_type == "raise" for e in outgoing_raise)
+        assert not any(e.edge_type == "return" for e in outgoing_raise)
 
     def test_with_cleanup_on_return_raise_break_and_continue(self):
         code = """
@@ -753,6 +793,7 @@ def with_exits(items, flag):
             if flag:
                 raise RuntimeError("boom")
             return f.read()
+        after_with()
     return None
 """
         tree = ast.parse(code)
@@ -761,18 +802,18 @@ def with_exits(items, flag):
         assert ast.dump(tree) == before_dump
 
         cfg = cfgs["with_exits@2"]
-        cleanup_blocks = [b for b in cfg.nodes.values() if b.label == "With Cleanup"]
-        assert len(cleanup_blocks) == 1
-        cleanup_id = cleanup_blocks[0].block_id
-
-        incoming = [e for e in cfg.edges if e.target == cleanup_id and e.edge_type == "with_cleanup"]
-        assert len(incoming) == 4
-
-        outgoing = [e for e in cfg.edges if e.source == cleanup_id]
-        assert any(e.edge_type == "continue" for e in outgoing)
-        assert any(e.edge_type == "break" for e in outgoing)
-        assert any(e.edge_type == "raise" and e.target == cfg.exit_id for e in outgoing)
-        assert any(e.edge_type == "return" and e.target == cfg.exit_id for e in outgoing)
+        for expected_label, expected_edge_type in [
+            ("With Cleanup (continue)", "continue"),
+            ("With Cleanup (break)", "break"),
+            ("With Cleanup (raise)", "raise"),
+            ("With Cleanup (return)", "return"),
+        ]:
+            blocks = [b for b in cfg.nodes.values() if b.label == expected_label]
+            assert len(blocks) == 1
+            bid = blocks[0].block_id
+            assert any(e.target == bid and e.edge_type == "with_cleanup" for e in cfg.edges)
+            assert any(e.source == bid and e.edge_type == expected_edge_type for e in cfg.edges)
+            assert not any(e.source == bid and e.edge_type == "fallthrough" for e in cfg.edges)
 
         assert cfg.cyclomatic_status == "PARTIAL"
         assert any("__exit__/__aexit__" in lim for lim in cfg.limitations)
@@ -788,8 +829,8 @@ async def async_nested(cm1, cm2):
         cfgs = CFGBuilder.build_all(tree)
         cfg = cfgs["async_nested@2"]
 
-        outer_cleanups = [b for b in cfg.nodes.values() if b.label == "AsyncWith Cleanup"]
-        inner_cleanups = [b for b in cfg.nodes.values() if b.label == "With Cleanup"]
+        outer_cleanups = [b for b in cfg.nodes.values() if b.label == "AsyncWith Cleanup (return)"]
+        inner_cleanups = [b for b in cfg.nodes.values() if b.label == "With Cleanup (return)"]
         assert len(outer_cleanups) == 1
         assert len(inner_cleanups) == 1
 
@@ -804,3 +845,25 @@ async def async_nested(cm1, cm2):
             e.source == outer_id and e.target == cfg.exit_id and e.edge_type == "return"
             for e in cfg.edges
         )
+
+    def test_with_nested_try_except_handled_keeps_normal_continuation(self):
+        code = """
+def with_handled(cm):
+    with cm():
+        try:
+            risky()
+        except ValueError:
+            recover()
+    return 1
+"""
+        tree = ast.parse(code)
+        cfgs = CFGBuilder.build_all(tree)
+        cfg = cfgs["with_handled@2"]
+
+        normal_cleanups = [b for b in cfg.nodes.values() if b.label == "With Cleanup"]
+        assert len(normal_cleanups) == 1
+        cleanup_id = normal_cleanups[0].block_id
+
+        # Normal fallthrough from try/except reaches With Cleanup and continues to return 1
+        assert any(e.target == cleanup_id and e.edge_type == "fallthrough" for e in cfg.edges)
+        assert any(e.source == cleanup_id and e.target == cfg.exit_id and e.edge_type == "return" for e in cfg.edges)
