@@ -264,6 +264,801 @@ def check_nested(a, b, c):
         assert cfg.cyclomatic_complexity == 4  # if (+1), and (+1), or (+1)
         assert cfg.decision_points == {"if": 1, "and": 1, "or": 1}
 
+    def test_chained_comparison_two_part_short_circuit(self):
+        code = """
+def check_chained(a, b, c):
+    if a < b < c:
+        return 1
+    return 0
+"""
+        tree = ast.parse(code)
+        cfgs = CFGBuilder.build_all(tree)
+        cfg = cfgs["check_chained@2"]
+
+        assert cfg.cyclomatic_status == "COMPLETE"
+        assert cfg.limitations == []
+        assert cfg.decision_points == {"if": 1, "chained_comparison": 1}
+        assert cfg.cyclomatic_complexity == 3  # if (+1), chained_comparison (+1)
+        assert cfg.graph_cyclomatic == 3
+        assert cfg.decision_cyclomatic == 3
+        assert cfg.cyclomatic_discrepancy == 0
+        assert cfg.unreachable_basic_blocks == 0
+
+        # Source-ordered short-circuit comparison blocks: a < b first, then b < c
+        cmp_blocks = [
+            n for n in cfg.nodes.values()
+            if n.block_type == "short_circuit_header"
+        ]
+        assert len(cmp_blocks) == 2
+        assert cmp_blocks[0].statement_snippets() == ["a < b"]
+        assert cmp_blocks[1].statement_snippets() == ["b < c"]
+
+        first_cmp, second_cmp = cmp_blocks
+        then_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["return 1"])
+        false_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["return 0"])
+
+        # First comparison: True -> second comparison, False -> false target directly
+        assert any(
+            e.source == first_cmp.block_id
+            and e.target == second_cmp.block_id
+            and e.edge_type == "branch_true"
+            for e in cfg.edges
+        )
+        assert any(
+            e.source == first_cmp.block_id
+            and e.target == false_block.block_id
+            and e.edge_type == "branch_false"
+            for e in cfg.edges
+        )
+
+        # Second comparison: True -> then body, False -> false target
+        assert any(
+            e.source == second_cmp.block_id
+            and e.target == then_block.block_id
+            and e.edge_type == "branch_true"
+            for e in cfg.edges
+        )
+        assert any(
+            e.source == second_cmp.block_id
+            and e.target == false_block.block_id
+            and e.edge_type == "branch_false"
+            for e in cfg.edges
+        )
+
+    def test_chained_comparison_eval_order_and_single_intermediate_eval(self):
+        code = """
+def check_calls():
+    if first() < middle() < last():
+        return 1
+    return 0
+"""
+        tree = ast.parse(code)
+        before_dump = ast.dump(tree, include_attributes=True)
+        cfg = CFGBuilder.build_all(tree)["check_calls@2"]
+
+        assert ast.dump(tree, include_attributes=True) == before_dump
+        assert cfg.cyclomatic_status == "COMPLETE"
+        assert cfg.decision_points == {"if": 1, "chained_comparison": 1}
+        assert cfg.cyclomatic_complexity == 3
+        assert cfg.graph_cyclomatic == 3
+        assert cfg.decision_cyclomatic == 3
+        assert cfg.cyclomatic_discrepancy == 0
+
+        cmp_blocks = [n for n in cfg.nodes.values() if n.block_type == "short_circuit_header"]
+        assert len(cmp_blocks) == 2
+        first_cmp, second_cmp = cmp_blocks
+
+        # Block 0 evaluates first(), then middle() once, then compares their temps
+        assert len(first_cmp.statements) == 3
+        assign_left, assign_mid, cmp_0 = first_cmp.statements
+        assert isinstance(assign_left, ast.Assign) and getattr(assign_left, "is_synthetic", False) is True
+        assert isinstance(assign_mid, ast.Assign) and getattr(assign_mid, "is_synthetic", False) is True
+        assert ast.unparse(assign_left.value) == "first()"
+        assert ast.unparse(assign_mid.value) == "middle()"
+        assert isinstance(cmp_0, ast.Compare)
+        assert cmp_0.left.id == assign_left.targets[0].id
+        assert cmp_0.comparators[0].id == assign_mid.targets[0].id
+
+        # Block 1 reuses middle()'s temp and evaluates last() only on first_cmp True
+        assert len(second_cmp.statements) == 1
+        cmp_1 = second_cmp.statements[0]
+        assert isinstance(cmp_1, ast.Compare)
+        assert cmp_1.left.id == assign_mid.targets[0].id
+        assert ast.unparse(cmp_1.comparators[0]) == "last()"
+
+        # middle() is evaluated once across the CFG, and serialized output hides synthetic temps
+        middle_calls = [
+            n for block in cfg.nodes.values()
+            for stmt in block.statements
+            for n in ast.walk(stmt)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "middle"
+        ]
+        assert len(middle_calls) == 1
+        serialized = cfg.to_dict()
+        for node in serialized["nodes"]:
+            for s in node["statements"]:
+                assert "__cfg_tmp_" not in s
+        assert first_cmp.statement_snippets() == ["first() < middle()"]
+        assert second_cmp.statement_snippets() == ["middle() < last()"]
+        assert first_cmp.statement_count == 0
+        assert second_cmp.statement_count == 0
+
+    def test_chained_comparison_atomic_names_no_synthetic_temps(self):
+        code = """
+def check_names(a, b, c):
+    if a < b < c:
+        return 1
+    return 0
+"""
+        cfg = CFGBuilder.build_all(ast.parse(code))["check_names@2"]
+        assert cfg.cyclomatic_status == "COMPLETE"
+        assert cfg.cyclomatic_complexity == 3
+        assert cfg.cyclomatic_discrepancy == 0
+
+        cmp_blocks = [n for n in cfg.nodes.values() if n.block_type == "short_circuit_header"]
+        assert len(cmp_blocks) == 2
+        assert len(cmp_blocks[0].statements) == 1
+        assert len(cmp_blocks[1].statements) == 1
+        assert not any(
+            getattr(s, "is_synthetic", False)
+            for block in cfg.nodes.values()
+            for s in block.statements
+        )
+
+    def test_chained_comparison_three_part_short_circuit(self):
+        code = """
+def check_three(a, b, c, d):
+    if a < b < c < d:
+        return 1
+    return 0
+"""
+        cfg = CFGBuilder.build_all(ast.parse(code))["check_three@2"]
+
+        assert cfg.cyclomatic_status == "COMPLETE"
+        assert cfg.limitations == []
+        assert cfg.decision_points == {"if": 1, "chained_comparison": 2}
+        assert cfg.cyclomatic_complexity == 4
+        assert cfg.graph_cyclomatic == 4
+        assert cfg.decision_cyclomatic == 4
+        assert cfg.cyclomatic_discrepancy == 0
+
+        cmp_blocks = [n for n in cfg.nodes.values() if n.block_type == "short_circuit_header"]
+        assert [b.statement_snippets()[0] for b in cmp_blocks] == ["a < b", "b < c", "c < d"]
+
+        b0, b1, b2 = cmp_blocks
+        then_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["return 1"])
+        false_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["return 0"])
+
+        assert any(e.source == b0.block_id and e.target == b1.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        assert any(e.source == b1.block_id and e.target == b2.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        assert any(e.source == b2.block_id and e.target == then_block.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        for b in (b0, b1, b2):
+            assert any(e.source == b.block_id and e.target == false_block.block_id and e.edge_type == "branch_false" for e in cfg.edges)
+
+    def test_chained_comparison_with_embedded_ifexp_remains_partial(self):
+        code = """
+def m(a, cond, b, x):
+    if 0 < x < (a if cond else b):
+        return 1
+    return 0
+"""
+        tree = ast.parse(code)
+        before_dump = ast.dump(tree)
+        cfg = CFGBuilder.build_all(tree)["m@2"]
+
+        assert cfg.cyclomatic_status == "PARTIAL"
+        assert (
+            "Embedded branching expressions inside chained comparison operands are summarized at basic-block level"
+            in cfg.limitations
+        )
+
+        # Conditional expression must NOT be extracted into branch blocks ahead of 0 < x
+        assert not any(
+            n.block_type == "branch_header" or n.label.startswith("if_exp")
+            for n in cfg.nodes.values()
+        )
+
+        cmp_blocks = [n for n in cfg.nodes.values() if n.block_type == "short_circuit_header"]
+        assert len(cmp_blocks) == 2
+        first_cmp, second_cmp = cmp_blocks
+
+        assert first_cmp.label == "test 0 < x"
+        assert first_cmp.statement_snippets() == ["0 < x"]
+        assert second_cmp.label == "test x < (a if cond else b)"
+        assert second_cmp.statement_snippets() == ["x < (a if cond else b)"]
+
+        for cmp_block in cmp_blocks:
+            assert cmp_block.label.strip() != ""
+            snippets = cmp_block.statement_snippets()
+            assert snippets and all(snippet.strip() != "" for snippet in snippets)
+
+        # Second comparison must be reachable only via first comparison's true edge
+        incoming_to_second = [e for e in cfg.edges if e.target == second_cmp.block_id]
+        assert len(incoming_to_second) == 1
+        assert incoming_to_second[0].source == first_cmp.block_id
+        assert incoming_to_second[0].edge_type == "branch_true"
+
+        then_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["return 1"])
+        false_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["return 0"])
+        assert any(
+            e.source == first_cmp.block_id
+            and e.target == false_block.block_id
+            and e.edge_type == "branch_false"
+            for e in cfg.edges
+        )
+        assert any(
+            e.source == second_cmp.block_id
+            and e.target == then_block.block_id
+            and e.edge_type == "branch_true"
+            for e in cfg.edges
+        )
+        assert any(
+            e.source == second_cmp.block_id
+            and e.target == false_block.block_id
+            and e.edge_type == "branch_false"
+            for e in cfg.edges
+        )
+
+        assert ast.dump(tree) == before_dump
+
+    def test_while_chained_comparison_two_part_short_circuit(self):
+        code = """
+def poll_while(a, b, c):
+    while a < b < c:
+        process()
+    return 0
+"""
+        tree = ast.parse(code)
+        before_dump = ast.dump(tree)
+        cfg = CFGBuilder.build_all(tree)["poll_while@2"]
+
+        assert cfg.cyclomatic_status == "COMPLETE"
+        assert cfg.limitations == []
+        assert cfg.decision_points == {"while": 1, "chained_comparison": 1}
+        assert cfg.cyclomatic_complexity == 3  # while (+1) + chained_comparison (+1)
+        assert cfg.graph_cyclomatic == 3
+        assert cfg.decision_cyclomatic == 3
+        assert cfg.cyclomatic_discrepancy == 0
+        assert cfg.unreachable_basic_blocks == 0
+
+        cmp_blocks = [n for n in cfg.nodes.values() if n.block_type == "short_circuit_header"]
+        assert len(cmp_blocks) == 2
+        first_cmp, second_cmp = cmp_blocks
+        assert first_cmp.label == "test a < b"
+        assert first_cmp.statement_snippets() == ["a < b"]
+        assert second_cmp.label == "test b < c"
+        assert second_cmp.statement_snippets() == ["b < c"]
+
+        body_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["process()"])
+        exit_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["return 0"])
+
+        assert any(
+            e.source == first_cmp.block_id and e.target == second_cmp.block_id and e.edge_type == "branch_true"
+            for e in cfg.edges
+        )
+        assert any(
+            e.source == second_cmp.block_id and e.target == body_block.block_id and e.edge_type == "branch_true"
+            for e in cfg.edges
+        )
+        for cmp_block in cmp_blocks:
+            assert any(
+                e.source == cmp_block.block_id and e.target == exit_block.block_id and e.edge_type == "branch_false"
+                for e in cfg.edges
+            )
+
+        # Loop body loops back directly to the first comparison block
+        assert any(
+            e.source == body_block.block_id and e.target == first_cmp.block_id and e.edge_type == "loop_back"
+            for e in cfg.edges
+        )
+
+        serialized = cfg.to_dict()
+        assert serialized["cyclomatic_status"] == "COMPLETE"
+        assert ast.dump(tree) == before_dump
+
+    def test_while_chained_comparison_three_part_short_circuit(self):
+        code = """
+def loop_three(a, b, c, d):
+    while a < b < c < d:
+        if skip():
+            continue
+        work()
+    return 0
+"""
+        tree = ast.parse(code)
+        cfg = CFGBuilder.build_all(tree)["loop_three@2"]
+
+        assert cfg.cyclomatic_status == "COMPLETE"
+        assert cfg.limitations == []
+        assert cfg.decision_points == {"while": 1, "chained_comparison": 2, "if": 1}
+        assert cfg.cyclomatic_complexity == 5  # 1 + while(1) + chained(2) + if(1)
+        assert cfg.graph_cyclomatic == 5
+        assert cfg.decision_cyclomatic == 5
+        assert cfg.cyclomatic_discrepancy == 0
+
+        cmp_blocks = [n for n in cfg.nodes.values() if n.block_type == "short_circuit_header"]
+        assert [b.statement_snippets()[0] for b in cmp_blocks] == ["a < b", "b < c", "c < d"]
+        b0, b1, b2 = cmp_blocks
+
+        body_start = next(n for n in cfg.nodes.values() if n.label == "if skip()")
+        work_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["work()"])
+        continue_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["continue"])
+        exit_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["return 0"])
+
+        assert any(e.source == b0.block_id and e.target == b1.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        assert any(e.source == b1.block_id and e.target == b2.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        assert any(e.source == b2.block_id and e.target == body_start.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        for b in (b0, b1, b2):
+            assert any(e.source == b.block_id and e.target == exit_block.block_id and e.edge_type == "branch_false" for e in cfg.edges)
+
+        assert any(e.source == work_block.block_id and e.target == b0.block_id and e.edge_type == "loop_back" for e in cfg.edges)
+        assert any(e.source == continue_block.block_id and e.target == b0.block_id and e.edge_type == "continue" for e in cfg.edges)
+
+    def test_while_chained_comparison_eval_order_and_single_intermediate_eval(self):
+        code = """
+def poll_calls():
+    while first() < middle() < last():
+        step()
+    return 0
+"""
+        tree = ast.parse(code)
+        before_dump = ast.dump(tree)
+        cfg = CFGBuilder.build_all(tree)["poll_calls@2"]
+
+        assert cfg.cyclomatic_status == "COMPLETE"
+        assert cfg.limitations == []
+        assert cfg.decision_points == {"while": 1, "chained_comparison": 1}
+        assert cfg.cyclomatic_complexity == 3
+        assert cfg.cyclomatic_discrepancy == 0
+
+        cmp_blocks = [n for n in cfg.nodes.values() if n.block_type == "short_circuit_header"]
+        assert len(cmp_blocks) == 2
+        b0, b1 = cmp_blocks
+
+        # b0 evaluates first() then middle() once before comparing
+        assert len(b0.statements) == 3
+        first_assign, mid_assign, cmp0 = b0.statements
+        assert isinstance(first_assign, ast.Assign) and isinstance(mid_assign, ast.Assign)
+        assert ast.unparse(first_assign.value) == "first()"
+        assert ast.unparse(mid_assign.value) == "middle()"
+        assert isinstance(cmp0, ast.Compare)
+        assert b0.statement_snippets() == ["first() < middle()"]
+
+        # b1 reuses the synthetic temp for middle() without re-evaluating middle()
+        assert len(b1.statements) == 1
+        cmp1 = b1.statements[0]
+        assert isinstance(cmp1, ast.Compare)
+        assert cmp1.left.id == mid_assign.targets[0].id
+        assert b1.statement_snippets() == ["middle() < last()"]
+
+        body_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["step()"])
+        assert any(e.source == body_block.block_id and e.target == b0.block_id and e.edge_type == "loop_back" for e in cfg.edges)
+
+        serialized = cfg.to_dict()
+        for node in serialized["nodes"]:
+            assert "__cfg_tmp_" not in node["label"]
+            for snippet in node["statements"]:
+                assert "__cfg_tmp_" not in snippet
+        assert ast.dump(tree) == before_dump
+
+    def test_while_chained_comparison_with_embedded_ifexp_remains_partial(self):
+        code = """
+def loop_embedded_ifexp(a, cond, b, x):
+    while 0 < x < (a if cond else b):
+        x = step(x)
+    return x
+"""
+        tree = ast.parse(code)
+        before_dump = ast.dump(tree)
+        cfg = CFGBuilder.build_all(tree)["loop_embedded_ifexp@2"]
+
+        assert cfg.cyclomatic_status == "PARTIAL"
+        assert (
+            "Embedded branching expressions inside chained comparison operands are summarized at basic-block level"
+            in cfg.limitations
+        )
+
+        # Conditional expression must NOT be extracted ahead of 0 < x
+        assert not any(
+            n.block_type == "branch_header" or n.label.startswith("if_exp")
+            for n in cfg.nodes.values()
+        )
+
+        cmp_blocks = [n for n in cfg.nodes.values() if n.block_type == "short_circuit_header"]
+        assert len(cmp_blocks) == 2
+        first_cmp, second_cmp = cmp_blocks
+
+        assert first_cmp.label == "test 0 < x"
+        assert first_cmp.statement_snippets() == ["0 < x"]
+        assert second_cmp.label == "test x < (a if cond else b)"
+        assert second_cmp.statement_snippets() == ["x < (a if cond else b)"]
+
+        for cmp_block in cmp_blocks:
+            assert cmp_block.label.strip() != ""
+            snippets = cmp_block.statement_snippets()
+            assert snippets and all(snippet.strip() != "" for snippet in snippets)
+
+        incoming_to_second = [e for e in cfg.edges if e.target == second_cmp.block_id]
+        assert len(incoming_to_second) == 1
+        assert incoming_to_second[0].source == first_cmp.block_id
+        assert incoming_to_second[0].edge_type == "branch_true"
+
+        body_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["x = step(x)"])
+        exit_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["return x"])
+        assert any(
+            e.source == second_cmp.block_id and e.target == body_block.block_id and e.edge_type == "branch_true"
+            for e in cfg.edges
+        )
+        for cmp_block in cmp_blocks:
+            assert any(
+                e.source == cmp_block.block_id and e.target == exit_block.block_id and e.edge_type == "branch_false"
+                for e in cfg.edges
+            )
+        assert any(
+            e.source == body_block.block_id and e.target == first_cmp.block_id and e.edge_type == "loop_back"
+            for e in cfg.edges
+        )
+
+        assert ast.dump(tree) == before_dump
+
+    def test_while_chained_comparison_else_break_and_continue(self):
+        code = """
+def search_window(a, b, c):
+    while a < b < c:
+        if skip():
+            continue
+        if found():
+            break
+        work()
+    else:
+        fallback()
+    return 0
+"""
+        tree = ast.parse(code)
+        before_dump = ast.dump(tree)
+        cfg = CFGBuilder.build_all(tree)["search_window@2"]
+
+        assert cfg.cyclomatic_status == "COMPLETE"
+        assert cfg.limitations == []
+        assert cfg.decision_points == {"while": 1, "chained_comparison": 1, "if": 2}
+        assert cfg.cyclomatic_complexity == 5  # 1 + while(1) + chained(1) + if(2)
+        assert cfg.graph_cyclomatic == 5
+        assert cfg.decision_cyclomatic == 5
+        assert cfg.cyclomatic_discrepancy == 0
+
+        cmp_blocks = [n for n in cfg.nodes.values() if n.block_type == "short_circuit_header"]
+        assert [b.statement_snippets()[0] for b in cmp_blocks] == ["a < b", "b < c"]
+        first_cmp, second_cmp = cmp_blocks
+
+        body_entry = next(n for n in cfg.nodes.values() if n.label == "if skip()")
+        else_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["fallback()"])
+        join_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["return 0"])
+        continue_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["continue"])
+        break_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["break"])
+        work_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["work()"])
+
+        assert any(
+            e.source == first_cmp.block_id and e.target == second_cmp.block_id and e.edge_type == "branch_true"
+            for e in cfg.edges
+        )
+        assert any(
+            e.source == second_cmp.block_id and e.target == body_entry.block_id and e.edge_type == "branch_true"
+            for e in cfg.edges
+        )
+
+        # Every comparison's false edge goes directly to the loop-else entry
+        for cmp_block in cmp_blocks:
+            false_edges = [
+                e for e in cfg.edges
+                if e.source == cmp_block.block_id and e.edge_type == "branch_false"
+            ]
+            assert len(false_edges) == 1
+            assert false_edges[0].target == else_block.block_id
+
+        # Normal loop-else completion falls through to Loop Exit Join
+        assert any(
+            e.source == else_block.block_id and e.target == join_block.block_id and e.edge_type == "fallthrough"
+            for e in cfg.edges
+        )
+
+        # break exits directly to Loop Exit Join, bypassing the else block
+        break_edges = [e for e in cfg.edges if e.source == break_block.block_id and e.edge_type == "break"]
+        assert len(break_edges) == 1
+        assert break_edges[0].target == join_block.block_id
+        assert break_edges[0].target != else_block.block_id
+
+        # Normal loop-body completion and continue both return to the first comparison
+        assert any(
+            e.source == work_block.block_id and e.target == first_cmp.block_id and e.edge_type == "loop_back"
+            for e in cfg.edges
+        )
+        assert any(
+            e.source == continue_block.block_id and e.target == first_cmp.block_id and e.edge_type == "continue"
+            for e in cfg.edges
+        )
+        assert ast.dump(tree) == before_dump
+
+    def test_if_and_chained_comparison_short_circuit(self):
+        code = """
+def check_and_chain(flag, a, b, c):
+    if flag and a < b < c:
+        process()
+    return 0
+"""
+        tree = ast.parse(code)
+        before_dump = ast.dump(tree)
+        cfg = CFGBuilder.build_all(tree)["check_and_chain@2"]
+
+        assert cfg.cyclomatic_status == "COMPLETE"
+        assert cfg.limitations == []
+        assert cfg.decision_points == {"if": 1, "and": 1, "chained_comparison": 1}
+        assert cfg.cyclomatic_complexity == 4
+        assert cfg.graph_cyclomatic == 4
+        assert cfg.decision_cyclomatic == 4
+        assert cfg.cyclomatic_discrepancy == 0
+
+        flag_block = next(n for n in cfg.nodes.values() if n.label == "test flag")
+        cmp1 = next(n for n in cfg.nodes.values() if n.label == "test a < b")
+        cmp2 = next(n for n in cfg.nodes.values() if n.label == "test b < c")
+        then_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["process()"])
+        join_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["return 0"])
+        start_block = next(n for n in cfg.nodes.values() if n.label == "Start")
+
+        assert any(e.source == start_block.block_id and e.target == flag_block.block_id and e.edge_type == "fallthrough" for e in cfg.edges)
+        assert any(e.source == flag_block.block_id and e.target == cmp1.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        assert any(e.source == flag_block.block_id and e.target == join_block.block_id and e.edge_type == "branch_false" for e in cfg.edges)
+        assert any(e.source == cmp1.block_id and e.target == cmp2.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        assert any(e.source == cmp1.block_id and e.target == join_block.block_id and e.edge_type == "branch_false" for e in cfg.edges)
+        assert any(e.source == cmp2.block_id and e.target == then_block.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        assert any(e.source == cmp2.block_id and e.target == join_block.block_id and e.edge_type == "branch_false" for e in cfg.edges)
+        assert ast.dump(tree) == before_dump
+
+    def test_if_or_chained_comparison_short_circuit(self):
+        code = """
+def check_or_chain(flag, a, b, c):
+    if flag or a < b < c:
+        process()
+    return 0
+"""
+        tree = ast.parse(code)
+        before_dump = ast.dump(tree)
+        cfg = CFGBuilder.build_all(tree)["check_or_chain@2"]
+
+        assert cfg.cyclomatic_status == "COMPLETE"
+        assert cfg.limitations == []
+        assert cfg.decision_points == {"if": 1, "or": 1, "chained_comparison": 1}
+        assert cfg.cyclomatic_complexity == 4
+        assert cfg.graph_cyclomatic == 4
+        assert cfg.decision_cyclomatic == 4
+        assert cfg.cyclomatic_discrepancy == 0
+
+        flag_block = next(n for n in cfg.nodes.values() if n.label == "test flag")
+        cmp1 = next(n for n in cfg.nodes.values() if n.label == "test a < b")
+        cmp2 = next(n for n in cfg.nodes.values() if n.label == "test b < c")
+        then_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["process()"])
+        join_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["return 0"])
+
+        # True flag short-circuits past the chained comparison directly to Then
+        assert any(e.source == flag_block.block_id and e.target == then_block.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        assert any(e.source == flag_block.block_id and e.target == cmp1.block_id and e.edge_type == "branch_false" for e in cfg.edges)
+        assert any(e.source == cmp1.block_id and e.target == cmp2.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        assert any(e.source == cmp1.block_id and e.target == join_block.block_id and e.edge_type == "branch_false" for e in cfg.edges)
+        assert any(e.source == cmp2.block_id and e.target == then_block.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        assert any(e.source == cmp2.block_id and e.target == join_block.block_id and e.edge_type == "branch_false" for e in cfg.edges)
+        assert ast.dump(tree) == before_dump
+
+    def test_if_and_two_chained_comparisons_and_eval_order(self):
+        code = """
+def check_two_chains(a, b, c, x, y, z):
+    if (a < b < c) and (x < y < z):
+        process()
+    return 0
+
+def check_two_call_chains():
+    if (first() < middle() < last()) and (left() < mid2() < right()):
+        process()
+    return 0
+"""
+        tree = ast.parse(code)
+        before_dump = ast.dump(tree)
+        cfgs = CFGBuilder.build_all(tree)
+
+        cfg = cfgs["check_two_chains@2"]
+        assert cfg.cyclomatic_status == "COMPLETE"
+        assert cfg.limitations == []
+        assert cfg.decision_points == {"if": 1, "and": 1, "chained_comparison": 2}
+        assert cfg.cyclomatic_complexity == 5
+        assert cfg.graph_cyclomatic == 5
+        assert cfg.decision_cyclomatic == 5
+        assert cfg.cyclomatic_discrepancy == 0
+
+        cmp_a1 = next(n for n in cfg.nodes.values() if n.label == "test a < b")
+        cmp_a2 = next(n for n in cfg.nodes.values() if n.label == "test b < c")
+        cmp_x1 = next(n for n in cfg.nodes.values() if n.label == "test x < y")
+        cmp_x2 = next(n for n in cfg.nodes.values() if n.label == "test y < z")
+        then_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["process()"])
+        join_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["return 0"])
+
+        assert any(e.source == cmp_a1.block_id and e.target == cmp_a2.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        assert any(e.source == cmp_a2.block_id and e.target == cmp_x1.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        assert any(e.source == cmp_x1.block_id and e.target == cmp_x2.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        assert any(e.source == cmp_x2.block_id and e.target == then_block.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        for cmp_block in (cmp_a1, cmp_a2, cmp_x1, cmp_x2):
+            assert any(e.source == cmp_block.block_id and e.target == join_block.block_id and e.edge_type == "branch_false" for e in cfg.edges)
+
+        # Separate non-atomic chains use distinct synthetic temps and preserve eval order
+        call_cfg = cfgs["check_two_call_chains@7"]
+        assert call_cfg.cyclomatic_status == "COMPLETE"
+        assert call_cfg.decision_points == {"if": 1, "and": 1, "chained_comparison": 2}
+        assert call_cfg.cyclomatic_complexity == 5
+        assert call_cfg.cyclomatic_discrepancy == 0
+
+        c1_first = next(n for n in call_cfg.nodes.values() if n.label == "test first() < middle()")
+        c1_second = next(n for n in call_cfg.nodes.values() if n.label == "test middle() < last()")
+        c2_first = next(n for n in call_cfg.nodes.values() if n.label == "test left() < mid2()")
+        c2_second = next(n for n in call_cfg.nodes.values() if n.label == "test mid2() < right()")
+
+        assert [ast.unparse(s.value) for s in c1_first.statements[:2]] == ["first()", "middle()"]
+        assert c1_second.statements[0].left.id == c1_first.statements[1].targets[0].id
+        assert [ast.unparse(s.value) for s in c2_first.statements[:2]] == ["left()", "mid2()"]
+        assert c2_second.statements[0].left.id == c2_first.statements[1].targets[0].id
+        assert c1_first.statements[1].targets[0].id != c2_first.statements[1].targets[0].id
+
+        for node in call_cfg.to_dict()["nodes"]:
+            assert "__cfg_tmp_" not in node["label"]
+            for snippet in node["statements"]:
+                assert "__cfg_tmp_" not in snippet
+
+        assert ast.dump(tree) == before_dump
+
+    def test_while_boolop_chained_comparison_and_controls(self):
+        code = """
+def loop_and_chain(flag, a, b, c):
+    while flag and a < b < c:
+        process()
+    return 0
+
+def loop_or_chain_controls(flag, a, b, c):
+    while flag or a < b < c:
+        if skip():
+            continue
+        if stop():
+            break
+        work()
+    else:
+        fallback()
+    return 0
+"""
+        tree = ast.parse(code)
+        before_dump = ast.dump(tree)
+        cfgs = CFGBuilder.build_all(tree)
+
+        cfg = cfgs["loop_and_chain@2"]
+        assert cfg.cyclomatic_status == "COMPLETE"
+        assert cfg.limitations == []
+        assert cfg.decision_points == {"while": 1, "and": 1, "chained_comparison": 1}
+        assert cfg.cyclomatic_complexity == 4
+        assert cfg.graph_cyclomatic == 4
+        assert cfg.decision_cyclomatic == 4
+        assert cfg.cyclomatic_discrepancy == 0
+
+        flag_block = next(n for n in cfg.nodes.values() if n.label == "test flag")
+        cmp1 = next(n for n in cfg.nodes.values() if n.label == "test a < b")
+        cmp2 = next(n for n in cfg.nodes.values() if n.label == "test b < c")
+        body_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["process()"])
+        exit_block = next(n for n in cfg.nodes.values() if n.statement_snippets() == ["return 0"])
+
+        assert any(e.source == flag_block.block_id and e.target == cmp1.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        assert any(e.source == cmp1.block_id and e.target == cmp2.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        assert any(e.source == cmp2.block_id and e.target == body_block.block_id and e.edge_type == "branch_true" for e in cfg.edges)
+        for src in (flag_block, cmp1, cmp2):
+            assert any(e.source == src.block_id and e.target == exit_block.block_id and e.edge_type == "branch_false" for e in cfg.edges)
+        assert any(e.source == body_block.block_id and e.target == flag_block.block_id and e.edge_type == "loop_back" for e in cfg.edges)
+
+        # while ... or (a < b < c) with continue, break, and else
+        ctrl_cfg = cfgs["loop_or_chain_controls@7"]
+        assert ctrl_cfg.cyclomatic_status == "COMPLETE"
+        assert ctrl_cfg.decision_points == {"while": 1, "or": 1, "chained_comparison": 1, "if": 2}
+        assert ctrl_cfg.cyclomatic_complexity == 6
+        assert ctrl_cfg.cyclomatic_discrepancy == 0
+
+        o_flag = next(n for n in ctrl_cfg.nodes.values() if n.label == "test flag")
+        o_cmp1 = next(n for n in ctrl_cfg.nodes.values() if n.label == "test a < b")
+        o_cmp2 = next(n for n in ctrl_cfg.nodes.values() if n.label == "test b < c")
+        o_body_entry = next(n for n in ctrl_cfg.nodes.values() if n.label == "if skip()")
+        o_else = next(n for n in ctrl_cfg.nodes.values() if n.statement_snippets() == ["fallback()"])
+        o_join = next(n for n in ctrl_cfg.nodes.values() if n.statement_snippets() == ["return 0"])
+        o_cont = next(n for n in ctrl_cfg.nodes.values() if n.statement_snippets() == ["continue"])
+        o_brk = next(n for n in ctrl_cfg.nodes.values() if n.statement_snippets() == ["break"])
+        o_work = next(n for n in ctrl_cfg.nodes.values() if n.statement_snippets() == ["work()"])
+
+        assert any(e.source == o_flag.block_id and e.target == o_body_entry.block_id and e.edge_type == "branch_true" for e in ctrl_cfg.edges)
+        assert any(e.source == o_flag.block_id and e.target == o_cmp1.block_id and e.edge_type == "branch_false" for e in ctrl_cfg.edges)
+        assert any(e.source == o_cmp1.block_id and e.target == o_else.block_id and e.edge_type == "branch_false" for e in ctrl_cfg.edges)
+        assert any(e.source == o_cmp2.block_id and e.target == o_else.block_id and e.edge_type == "branch_false" for e in ctrl_cfg.edges)
+        assert any(e.source == o_work.block_id and e.target == o_flag.block_id and e.edge_type == "loop_back" for e in ctrl_cfg.edges)
+        assert any(e.source == o_cont.block_id and e.target == o_flag.block_id and e.edge_type == "continue" for e in ctrl_cfg.edges)
+        assert any(e.source == o_brk.block_id and e.target == o_join.block_id and e.edge_type == "break" for e in ctrl_cfg.edges)
+
+        assert ast.dump(tree) == before_dump
+
+    def test_boolop_chained_comparison_partial_and_scope_boundaries(self):
+        code = """
+def if_embedded_ifexp(flag, a, cond, b, x):
+    if flag and 0 < x < (a if cond else b):
+        return 1
+    return 0
+
+def while_embedded_ifexp(flag, a, cond, b, x):
+    while flag and 0 < x < (a if cond else b):
+        x = step(x)
+    return x
+
+def if_sibling_ifexp_and_chain(a, cond, b, x):
+    if (a if cond else b) and 0 < x < 10:
+        return 1
+    return 0
+
+def if_not_chain_sibling(a, b, c, x):
+    if (not a < b < c) and 0 < x < 10:
+        return 1
+    return 0
+
+def ordinary_while_boolop(a, b):
+    while a and b:
+        step()
+    return 0
+
+def assert_and_match_untouched(flag, a, b, c, val):
+    assert flag and a < b < c
+    match val:
+        case v if flag and a < b < c:
+            return v
+    return 0
+"""
+        tree = ast.parse(code)
+        before_dump = ast.dump(tree)
+        cfgs = CFGBuilder.build_all(tree)
+
+        for name in ("if_embedded_ifexp@2", "while_embedded_ifexp@7"):
+            c = cfgs[name]
+            assert c.cyclomatic_status == "PARTIAL"
+            assert (
+                "Embedded branching expressions inside chained comparison operands are summarized at basic-block level"
+                in c.limitations
+            )
+            assert not any(n.block_type == "branch_header" or n.label.startswith("if_exp") for n in c.nodes.values())
+            assert any(n.label == "test flag" for n in c.nodes.values())
+            assert any(n.label == "test 0 < x" for n in c.nodes.values())
+            assert any(n.label == "test x < (a if cond else b)" for n in c.nodes.values())
+
+        sib_ifexp = cfgs["if_sibling_ifexp_and_chain@12"]
+        assert sib_ifexp.cyclomatic_status == "PARTIAL"
+        assert (
+            "Embedded branching expressions inside boolean operands are summarized at basic-block level"
+            in sib_ifexp.limitations
+        )
+
+        not_sib = cfgs["if_not_chain_sibling@17"]
+        assert not_sib.cyclomatic_status == "PARTIAL"
+        assert "Chained comparison short-circuiting is summarized at basic-block level" in not_sib.limitations
+        # The negated comparison stays as a single summarized leaf while 0 < x < 10 decomposes cleanly
+        assert any(n.label == "test not a < b < c" for n in not_sib.nodes.values())
+        assert any(n.label == "test 0 < x" for n in not_sib.nodes.values())
+        assert any(n.label == "test x < 10" for n in not_sib.nodes.values())
+
+        # Ordinary while BoolOp without chained comparison preserves existing monolithic loop_header behavior
+        ord_while = cfgs["ordinary_while_boolop@22"]
+        assert ord_while.decision_points == {"while": 1}
+        assert ord_while.cyclomatic_complexity == 2
+        assert any(n.block_type == "loop_header" and n.label == "while a and b" for n in ord_while.nodes.values())
+
+        # Assertions and match guards keep decompose_chained_compares=False
+        am_cfg = cfgs["assert_and_match_untouched@27"]
+        assert not any(n.label in ("test a < b", "test b < c") for n in am_cfg.nodes.values())
+
+        assert ast.dump(tree) == before_dump
+
     def test_boolean_op_in_assignment(self):
         code = """
 def assign_bool(a, b):

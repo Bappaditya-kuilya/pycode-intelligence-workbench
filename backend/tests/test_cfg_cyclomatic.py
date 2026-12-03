@@ -125,7 +125,7 @@ def comp_fn(nums):
         assert cfg.graph_cyclomatic == 1  # basic block contains comprehension expression atomically
         assert cfg.cyclomatic_discrepancy == 2
 
-    def test_partial_status_chained_comparison(self):
+    def test_complete_status_if_chained_comparison(self):
         code = """
 def range_check(x):
     if 0 < x < 100:
@@ -136,11 +136,32 @@ def range_check(x):
         cfgs = CFGBuilder.build_all(tree)
         cfg = cfgs["range_check@2"]
 
-        assert cfg.cyclomatic_status == "PARTIAL"
-        assert "Chained comparison short-circuiting is summarized at basic-block level" in cfg.limitations
+        assert cfg.cyclomatic_status == "COMPLETE"
+        assert cfg.limitations == []
+        assert cfg.decision_points == {"if": 1, "chained_comparison": 1}
         # 1 + if(1) + chained(1) = 3
         assert cfg.decision_cyclomatic == 3
-        assert cfg.graph_cyclomatic == 2  # atomic comparison test block
+        assert cfg.graph_cyclomatic == 3
+        assert cfg.cyclomatic_complexity == 3
+        assert cfg.cyclomatic_discrepancy == 0
+
+    def test_partial_status_chained_comparison(self):
+        code = """
+def range_check_assign(x):
+    in_range = 0 < x < 100
+    return in_range
+"""
+        tree = ast.parse(code)
+        cfgs = CFGBuilder.build_all(tree)
+        cfg = cfgs["range_check_assign@2"]
+
+        assert cfg.cyclomatic_status == "PARTIAL"
+        assert "Chained comparison short-circuiting is summarized at basic-block level" in cfg.limitations
+        assert cfg.decision_points == {"chained_comparison": 1}
+        # 1 + chained(1) = 2
+        assert cfg.decision_cyclomatic == 2
+        assert cfg.graph_cyclomatic == 1  # summarized inside assignment basic block
+        assert cfg.cyclomatic_discrepancy == 1
 
     def test_partial_status_try_except(self):
         code = """
