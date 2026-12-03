@@ -305,19 +305,61 @@ class LoopAnalyzer:
                         1.0,
                     )
 
-                # Check multi-variable sum range(n + m)
-                if isinstance(stop_arg, ast.BinOp) and isinstance(stop_arg.op, ast.Add):
-                    left_sym = self._extract_symbol(stop_arg.left)
-                    right_sym = self._extract_symbol(stop_arg.right)
-                    if left_sym != "constant" and right_sym != "constant":
-                        return (
-                            f"{left_sym}+{right_sym}",
-                            f"O({left_sym}+{right_sym})",
-                            f"Range bounded by sum ({left_sym} + {right_sym}).",
-                            iterable_str,
-                            False,
-                            1.0,
-                        )
+                # Preserve polynomial / multivariate growth directly:
+                # range(n + m) -> O(n+m), range(n * n) -> O(n²),
+                # range(n * m) -> O(n*m), range(n ** k) -> O(n^k)
+                if isinstance(stop_arg, ast.BinOp):
+                    if isinstance(stop_arg.op, ast.Add):
+                        left_sym = self._extract_symbol(stop_arg.left)
+                        right_sym = self._extract_symbol(stop_arg.right)
+                        if left_sym != "constant" and right_sym != "constant":
+                            return (
+                                f"{left_sym}+{right_sym}",
+                                f"O({left_sym}+{right_sym})",
+                                f"Range bounded by sum ({left_sym} + {right_sym}).",
+                                iterable_str,
+                                False,
+                                1.0,
+                            )
+                    if isinstance(stop_arg.op, ast.Mult):
+                        left_sym = self._extract_symbol(stop_arg.left)
+                        right_sym = self._extract_symbol(stop_arg.right)
+                        if left_sym != "constant" and right_sym != "constant":
+                            if left_sym == right_sym:
+                                return (
+                                    left_sym,
+                                    f"O({left_sym}²)",
+                                    f"Range bounded by square ({left_sym} * {left_sym}).",
+                                    iterable_str,
+                                    False,
+                                    2.0,
+                                )
+                            return (
+                                f"{left_sym}*{right_sym}",
+                                f"O({left_sym}*{right_sym})",
+                                f"Range bounded by product ({left_sym} * {right_sym}).",
+                                iterable_str,
+                                False,
+                                1.0,
+                            )
+                    if isinstance(stop_arg.op, ast.Pow):
+                        if isinstance(stop_arg.left, ast.Name) and isinstance(
+                            stop_arg.right, ast.Constant
+                        ):
+                            exp_val = stop_arg.right.value
+                            if isinstance(exp_val, (int, float)) and exp_val > 0:
+                                base = stop_arg.left.id
+                                exp_str = (
+                                    int(exp_val) if float(exp_val).is_integer() else exp_val
+                                )
+                                return (
+                                    base,
+                                    f"O({base}^{exp_str})",
+                                    f"Range bounded by power ({base} ** {exp_val}).",
+                                    iterable_str,
+                                    False,
+                                    float(exp_val),
+                                )
 
                 symbol = self._extract_symbol(stop_arg)
                 return symbol, "O(n)", f"Range loop running {symbol} times.", iterable_str, False, 1.0

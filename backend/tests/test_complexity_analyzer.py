@@ -178,6 +178,84 @@ def create_grid(n):
     assert res.space_complexity == "O(n²)"
 
 
+def test_polynomial_square_range(analyzer, parser):
+    """range(n * n) -> O(n²)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n * n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n²)"
+    assert res.confidence == "HIGH"
+
+
+def test_multivariate_product_range(analyzer, parser):
+    """range(n * m) -> O(n*m)"""
+    code = """
+def run(n, m):
+    count = 0
+    for _ in range(n * m):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n*m)"
+    assert res.confidence == "HIGH"
+
+
+def test_polynomial_cube_range(analyzer, parser):
+    """range(n ** 3) -> O(n³)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n ** 3):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n³)"
+    assert res.confidence == "HIGH"
+
+
+def test_multi_variable_sum_range_guard(analyzer, parser):
+    """range(n + m) -> O(n+m) (existing supported behavior)"""
+    code = """
+def run(n, m):
+    count = 0
+    for _ in range(n + m):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n+m)"
+
+
+def test_constant_range_guard(analyzer, parser):
+    """range(5) -> O(1) (existing supported behavior)"""
+    code = """
+def run():
+    count = 0
+    for _ in range(5):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(1)"
+
+
 def test_syntax_error_handling(parser):
     invalid_code = "def broken_func(:\n    return 42"
     tree, err = parser.parse_code(invalid_code)

@@ -447,10 +447,15 @@ class ComplexityAnalyzer:
             evidence.append(node.reasoning or "Asynchronous iteration cardinality cannot be determined statically.")
             conf = "MEDIUM"
         else:
-            var_name = node.bound_symbol if node.bound_symbol in ("m", "k", "W") else "n"
-            current_class = ComplexityClass.linear(var_name)
+            if node.dependent_degree > 1:
+                current_class = ComplexityClass.polynomial(node.dependent_degree)
+            elif "*" in node.bound_symbol:
+                current_class = ComplexityClass.multi_variable(node.bound_symbol)
+            else:
+                var_name = node.bound_symbol if node.bound_symbol in ("m", "k", "W") else "n"
+                current_class = ComplexityClass.linear(var_name)
             patterns.append(f"Loop bounded by {node.bound_symbol}")
-            evidence.append(f"Iteration bounded linearly by '{node.bound_symbol}'.")
+            evidence.append(f"Iteration bounded by '{node.bound_symbol}' ({node.complexity_class}).")
 
         # If no nested children
         if not node.children:
