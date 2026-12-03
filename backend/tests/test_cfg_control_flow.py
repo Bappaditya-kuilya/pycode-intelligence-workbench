@@ -739,3 +739,68 @@ def override_break(items):
         outgoing_from_fin = [e for e in cfg.edges if e.source == fin_id]
         assert any(e.target == cfg.exit_id and e.edge_type == "return" for e in outgoing_from_fin)
         assert not any(e.edge_type == "break" for e in outgoing_from_fin)
+
+
+    def test_with_cleanup_on_return_raise_break_and_continue(self):
+        code = """
+def with_exits(items, flag):
+    for item in items:
+        with open("x") as f:
+            if item == 0:
+                continue
+            if item < 0:
+                break
+            if flag:
+                raise RuntimeError("boom")
+            return f.read()
+    return None
+"""
+        tree = ast.parse(code)
+        before_dump = ast.dump(tree)
+        cfgs = CFGBuilder.build_all(tree)
+        assert ast.dump(tree) == before_dump
+
+        cfg = cfgs["with_exits@2"]
+        cleanup_blocks = [b for b in cfg.nodes.values() if b.label == "With Cleanup"]
+        assert len(cleanup_blocks) == 1
+        cleanup_id = cleanup_blocks[0].block_id
+
+        incoming = [e for e in cfg.edges if e.target == cleanup_id and e.edge_type == "with_cleanup"]
+        assert len(incoming) == 4
+
+        outgoing = [e for e in cfg.edges if e.source == cleanup_id]
+        assert any(e.edge_type == "continue" for e in outgoing)
+        assert any(e.edge_type == "break" for e in outgoing)
+        assert any(e.edge_type == "raise" and e.target == cfg.exit_id for e in outgoing)
+        assert any(e.edge_type == "return" and e.target == cfg.exit_id for e in outgoing)
+
+        assert cfg.cyclomatic_status == "PARTIAL"
+        assert any("__exit__/__aexit__" in lim for lim in cfg.limitations)
+
+    def test_async_with_and_nested_context_managers_cleanup_order(self):
+        code = """
+async def async_nested(cm1, cm2):
+    async with cm1() as a:
+        with cm2() as b:
+            return (a, b)
+"""
+        tree = ast.parse(code)
+        cfgs = CFGBuilder.build_all(tree)
+        cfg = cfgs["async_nested@2"]
+
+        outer_cleanups = [b for b in cfg.nodes.values() if b.label == "AsyncWith Cleanup"]
+        inner_cleanups = [b for b in cfg.nodes.values() if b.label == "With Cleanup"]
+        assert len(outer_cleanups) == 1
+        assert len(inner_cleanups) == 1
+
+        outer_id = outer_cleanups[0].block_id
+        inner_id = inner_cleanups[0].block_id
+
+        assert any(
+            e.source == inner_id and e.target == outer_id and e.edge_type == "with_cleanup"
+            for e in cfg.edges
+        )
+        assert any(
+            e.source == outer_id and e.target == cfg.exit_id and e.edge_type == "return"
+            for e in cfg.edges
+        )

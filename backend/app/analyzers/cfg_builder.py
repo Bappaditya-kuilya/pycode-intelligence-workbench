@@ -1189,16 +1189,29 @@ class CFGBuilder:
         return next_block
 
     def _handle_with(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
-        with_label = ast.unparse(stmt.items[0]) if hasattr(stmt, "items") and stmt.items else "with"
-        with_header = self._create_block(block_type="basic_block", label=f"with {with_label}", lineno=stmt.lineno)
+        is_async = isinstance(stmt, ast.AsyncWith)
+        prefix = "async with" if is_async else "with"
+        with_label = ast.unparse(stmt.items[0]) if hasattr(stmt, "items") and stmt.items else prefix
+        with_header = self._create_block(block_type="basic_block", label=f"{prefix} {with_label}", lineno=stmt.lineno)
         with_header.statements.append(stmt)
         self._add_edge(curr.block_id, with_header.block_id, edge_type="fallthrough")
 
+        cleanup_label = "AsyncWith Cleanup" if is_async else "With Cleanup"
+        cleanup_block = self._create_block(block_type="basic_block", label=cleanup_label)
+        cleanup_ctx = _CleanupContext(cleanup_block.block_id, len(self.loop_stack), edge_type="with_cleanup")
+        self.cleanup_stack.append(cleanup_ctx)
         body_final = self._build_statements(stmt.body, current_block=with_header)
-        cleanup_block = self._create_block(block_type="basic_block", label="With Cleanup")
+        self.cleanup_stack.pop()
+
         if body_final and not body_final.is_unreachable and body_final.terminator_type == "fallthrough":
             self._add_edge(body_final.block_id, cleanup_block.block_id, edge_type="fallthrough")
 
+        if any(edge_type == "raise" for edge_type, _, _ in cleanup_ctx.pending_transfers):
+            self._add_limitation(
+                "Context-manager __exit__/__aexit__ exception suppression cannot be statically proven without execution"
+            )
+
+        self._finalize_cleanup_transfers(cleanup_block, cleanup_ctx)
         return cleanup_block
 
     def _handle_try(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
