@@ -165,7 +165,7 @@ def safe_div(a, b):
         assert cfg.decision_points == {"except_handler": 2}
         assert cfg.decision_cyclomatic == 3
 
-    def test_partial_status_generator_yield(self):
+    def test_generator_yield_has_explicit_suspend_and_resume_edges(self):
         code = """
 def gen_numbers(n):
     for i in range(n):
@@ -175,8 +175,11 @@ def gen_numbers(n):
         cfgs = CFGBuilder.build_all(tree)
         cfg = cfgs["gen_numbers@2"]
 
-        assert cfg.cyclomatic_status == "PARTIAL"
-        assert "Generator yield/resume control flow is summarized" in cfg.limitations
+        assert cfg.cyclomatic_status == "COMPLETE"
+        assert "Generator yield/resume control flow is summarized" not in cfg.limitations
+        edge_types = [edge.edge_type for edge in cfg.edges]
+        assert "yield_suspend" in edge_types
+        assert "yield_resume" in edge_types
 
     def test_partial_status_pep634_match(self):
         code = """
