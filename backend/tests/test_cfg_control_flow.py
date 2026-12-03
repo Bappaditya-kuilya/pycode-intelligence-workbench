@@ -636,3 +636,106 @@ def f(a, b):
         assert cfg.graph_cyclomatic == 3
         assert cfg.decision_cyclomatic == 3
         assert cfg.decision_points == {"or": 1, "assert": 1}
+
+
+    def test_try_finally_routes_return_and_raise_through_finally(self):
+        code = """
+def f(x):
+    try:
+        if x < 0:
+            raise ValueError("neg")
+        return x
+    finally:
+        cleanup()
+"""
+        tree = ast.parse(code)
+        before_dump = ast.dump(tree)
+        cfgs = CFGBuilder.build_all(tree)
+        assert ast.dump(tree) == before_dump
+
+        cfg = cfgs["f@2"]
+        finally_blocks = [b for b in cfg.nodes.values() if b.block_type == "finally_block"]
+        assert len(finally_blocks) == 1
+        fin_id = finally_blocks[0].block_id
+
+        cleanup_edges = [e for e in cfg.edges if e.target == fin_id and e.edge_type == "finally_cleanup"]
+        assert len(cleanup_edges) >= 2
+
+        outgoing_from_fin = [e for e in cfg.edges if e.source == fin_id]
+        assert any(e.target == cfg.exit_id and e.edge_type == "return" for e in outgoing_from_fin)
+        assert any(e.target == cfg.exit_id and e.edge_type == "raise" for e in outgoing_from_fin)
+
+    def test_try_finally_routes_break_and_continue_in_loop(self):
+        code = """
+def loop_try(items):
+    for item in items:
+        try:
+            if item == 0:
+                continue
+            if item < 0:
+                break
+        finally:
+            cleanup()
+    return 1
+"""
+        tree = ast.parse(code)
+        cfgs = CFGBuilder.build_all(tree)
+        cfg = cfgs["loop_try@2"]
+
+        finally_blocks = [b for b in cfg.nodes.values() if b.block_type == "finally_block"]
+        assert len(finally_blocks) == 1
+        fin_id = finally_blocks[0].block_id
+
+        outgoing_from_fin = [e for e in cfg.edges if e.source == fin_id]
+        assert any(e.edge_type == "continue" for e in outgoing_from_fin)
+        assert any(e.edge_type == "break" for e in outgoing_from_fin)
+
+    def test_nested_try_finally_chains_cleanup_in_order(self):
+        code = """
+def nested(x):
+    try:
+        try:
+            return x
+        finally:
+            inner_cleanup()
+    finally:
+        outer_cleanup()
+"""
+        tree = ast.parse(code)
+        cfgs = CFGBuilder.build_all(tree)
+        cfg = cfgs["nested@2"]
+
+        finally_blocks = [b for b in cfg.nodes.values() if b.block_type == "finally_block"]
+        assert len(finally_blocks) == 2
+        outer_fin, inner_fin = finally_blocks[0], finally_blocks[1]
+
+        assert any(
+            e.source == inner_fin.block_id and e.target == outer_fin.block_id and e.edge_type == "finally_cleanup"
+            for e in cfg.edges
+        )
+        assert any(
+            e.source == outer_fin.block_id and e.target == cfg.exit_id and e.edge_type == "return"
+            for e in cfg.edges
+        )
+
+    def test_finally_return_overrides_pending_break(self):
+        code = """
+def override_break(items):
+    for item in items:
+        try:
+            break
+        finally:
+            return 99
+    return 0
+"""
+        tree = ast.parse(code)
+        cfgs = CFGBuilder.build_all(tree)
+        cfg = cfgs["override_break@2"]
+
+        finally_blocks = [b for b in cfg.nodes.values() if b.block_type == "finally_block"]
+        assert len(finally_blocks) == 1
+        fin_id = finally_blocks[0].block_id
+
+        outgoing_from_fin = [e for e in cfg.edges if e.source == fin_id]
+        assert any(e.target == cfg.exit_id and e.edge_type == "return" for e in outgoing_from_fin)
+        assert not any(e.edge_type == "break" for e in outgoing_from_fin)
