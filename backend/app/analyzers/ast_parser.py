@@ -16,7 +16,15 @@ class SafeASTParser:
     @staticmethod
     def parse_code(code: str) -> Tuple[Optional[ast.AST], Optional[SyntaxErrorInfo]]:
         # Tier 1: Pre-parse source boundary checks
-        encoded = code.encode("utf-8")
+        try:
+            encoded = code.encode("utf-8")
+        except UnicodeEncodeError:
+            return None, SyntaxErrorInfo(
+                line=1,
+                column=1,
+                message="Source code contains characters that cannot be encoded as UTF-8.",
+                snippet=None
+            )
         max_bytes = getattr(settings, "MAX_CODE_LENGTH_BYTES", SafeASTParser.MAX_CODE_BYTES)
         if len(encoded) > max_bytes:
             return None, SyntaxErrorInfo(

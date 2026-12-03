@@ -1,6 +1,9 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app.core.config import settings
@@ -37,6 +40,31 @@ app = FastAPI(
     description="Deterministic Python Static Code Complexity Analyzer Engine",
     lifespan=lifespan,
 )
+
+
+def _sanitize_for_json_response(value):
+    """Replace characters that cannot be encoded as UTF-8 (e.g. lone
+    surrogates) so error payloads echoing user input stay renderable."""
+    if isinstance(value, str):
+        return value.encode("utf-8", errors="replace").decode("utf-8")
+    if isinstance(value, list):
+        return [_sanitize_for_json_response(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _sanitize_for_json_response(item) for key, item in value.items()}
+    return value
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_exception_handler(
+    request: Request, exc: RequestValidationError
+):
+    # Mirror FastAPI's default 422 shape, but sanitize echoed input first:
+    # a lone surrogate in the request body would otherwise crash response
+    # rendering (UnicodeEncodeError) and surface as a generic HTTP 500.
+    return JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+        content={"detail": jsonable_encoder(_sanitize_for_json_response(exc.errors()))},
+    )
 
 # CORS Middleware
 app.add_middleware(
