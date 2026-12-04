@@ -226,9 +226,11 @@ class _CleanupContext:
     def __init__(
         self,
         loop_depth: int,
+        try_depth: int = 0,
         edge_type: str = "finally_cleanup",
     ):
         self.loop_depth = loop_depth
+        self.try_depth = try_depth
         self.edge_type = edge_type
         # Maps (edge_type, target_id, label) -> list of source block_ids
         self.pending_transfers: Dict[Tuple[str, str, str], List[str]] = {}
@@ -941,8 +943,20 @@ class CFGBuilder:
         curr.terminator_type = "raise"
         if self.try_stack:
             try_ctx = self.try_stack[-1]
+            cleanup_inside_try = (
+                bool(self.cleanup_stack)
+                and self.cleanup_stack[-1].try_depth >= len(self.try_stack)
+            )
             for h_id in try_ctx.handler_ids:
-                self._add_edge(curr.block_id, h_id, edge_type="except_dispatch", label="except_dispatch (candidate)")
+                if cleanup_inside_try:
+                    self._route_abrupt_transfer(
+                        curr,
+                        edge_type="except_dispatch",
+                        target_id=h_id,
+                        label="except_dispatch (candidate)",
+                    )
+                else:
+                    self._add_edge(curr.block_id, h_id, edge_type="except_dispatch", label="except_dispatch (candidate)")
             self._route_abrupt_transfer(curr, edge_type="raise", target_id=self.exit_id, label="raise (unhandled)")
             self._add_limitation("Exception flow does not represent all statement-level implicit exceptions")
         else:
@@ -1207,7 +1221,7 @@ class CFGBuilder:
         self._add_edge(curr.block_id, with_header.block_id, edge_type="fallthrough")
 
         cleanup_label = "AsyncWith Cleanup" if is_async else "With Cleanup"
-        cleanup_ctx = _CleanupContext(len(self.loop_stack), edge_type="with_cleanup")
+        cleanup_ctx = _CleanupContext(len(self.loop_stack), len(self.try_stack), edge_type="with_cleanup")
         self.cleanup_stack.append(cleanup_ctx)
         body_final = self._build_statements(stmt.body, current_block=with_header)
         self.cleanup_stack.pop()
@@ -1248,7 +1262,7 @@ class CFGBuilder:
 
         self.try_stack.append(_TryContext([h.block_id for h in handler_blocks], finally_block.block_id if stmt.finalbody else None))
         cleanup_ctx = (
-            _CleanupContext(len(self.loop_stack), edge_type="finally_cleanup")
+            _CleanupContext(len(self.loop_stack), len(self.try_stack), edge_type="finally_cleanup")
             if stmt.finalbody
             else None
         )

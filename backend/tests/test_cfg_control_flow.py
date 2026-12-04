@@ -867,3 +867,67 @@ def with_handled(cm):
         # Normal fallthrough from try/except reaches With Cleanup and continues to return 1
         assert any(e.target == cleanup_id and e.edge_type == "fallthrough" for e in cfg.edges)
         assert any(e.source == cleanup_id and e.target == cfg.exit_id and e.edge_type == "return" for e in cfg.edges)
+
+
+    def test_outer_try_except_around_with_routes_raise_through_cleanup(self):
+        code = """
+def process(cm):
+    try:
+        with cm:
+            raise ValueError()
+    except ValueError:
+        handle()
+"""
+        tree = ast.parse(code)
+        cfgs = CFGBuilder.build_all(tree)
+        cfg = cfgs["process@2"]
+
+        except_handlers = [b for b in cfg.nodes.values() if b.block_type == "except_handler"]
+        assert len(except_handlers) == 1
+        handler_id = except_handlers[0].block_id
+
+        raise_blocks = [b for b in cfg.nodes.values() if b.terminator_type == "raise"]
+        assert len(raise_blocks) == 1
+        raise_id = raise_blocks[0].block_id
+
+        # Raise inside `with` must NOT have a direct edge to the outer except handler
+        assert not any(
+            e.source == raise_id and e.target == handler_id
+            for e in cfg.edges
+        )
+
+        # Instead, raise routes through With Cleanup -> outer except handler
+        cleanup_blocks = [b for b in cfg.nodes.values() if b.label == "With Cleanup (except_dispatch (candidate))"]
+        assert len(cleanup_blocks) == 1
+        cleanup_id = cleanup_blocks[0].block_id
+        assert any(e.source == raise_id and e.target == cleanup_id and e.edge_type == "with_cleanup" for e in cfg.edges)
+        assert any(e.source == cleanup_id and e.target == handler_id and e.edge_type == "except_dispatch" for e in cfg.edges)
+
+    def test_outer_try_except_around_async_with_routes_raise_through_cleanup(self):
+        code = """
+async def process_async(cm):
+    try:
+        async with cm:
+            raise ValueError()
+    except ValueError:
+        handle()
+"""
+        tree = ast.parse(code)
+        cfgs = CFGBuilder.build_all(tree)
+        cfg = cfgs["process_async@2"]
+
+        except_handlers = [b for b in cfg.nodes.values() if b.block_type == "except_handler"]
+        assert len(except_handlers) == 1
+        handler_id = except_handlers[0].block_id
+
+        raise_blocks = [b for b in cfg.nodes.values() if b.terminator_type == "raise"]
+        assert len(raise_blocks) == 1
+        raise_id = raise_blocks[0].block_id
+
+        assert not any(e.source == raise_id and e.target == handler_id for e in cfg.edges)
+
+        cleanup_blocks = [b for b in cfg.nodes.values() if b.label == "AsyncWith Cleanup (except_dispatch (candidate))"]
+        assert len(cleanup_blocks) == 1
+        cleanup_id = cleanup_blocks[0].block_id
+        assert any(e.source == raise_id and e.target == cleanup_id and e.edge_type == "with_cleanup" for e in cfg.edges)
+        assert any(e.source == cleanup_id and e.target == handler_id and e.edge_type == "except_dispatch" for e in cfg.edges)
