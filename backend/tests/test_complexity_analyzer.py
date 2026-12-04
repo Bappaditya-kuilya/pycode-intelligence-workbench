@@ -256,6 +256,66 @@ def run():
     assert res.time_complexity == "O(1)"
 
 
+def test_unsupported_variable_exponent_same_var(analyzer, parser):
+    """range(n ** n) -> Unknown (variable exponent, not classifiable)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n ** n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
+def test_unsupported_variable_exponent_two_vars(analyzer, parser):
+    """range(n ** m) -> Unknown (variable exponent, not classifiable)"""
+    code = """
+def run(n, m):
+    count = 0
+    for _ in range(n ** m):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
+def test_unsupported_exponential_range(analyzer, parser):
+    """range(2 ** n) -> Unknown (exponential range)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(2 ** n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
+def test_unsupported_division_range(analyzer, parser):
+    """range(n / n) -> Unknown (division range)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n / n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
 def test_syntax_error_handling(parser):
     invalid_code = "def broken_func(:\n    return 42"
     tree, err = parser.parse_code(invalid_code)

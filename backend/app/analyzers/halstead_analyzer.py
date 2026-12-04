@@ -378,8 +378,6 @@ class _HalsteadCollector:
             if isinstance(node.format_spec, ast.JoinedStr):
                 for val in node.format_spec.values:
                     if isinstance(val, ast.Constant):
-                        if isinstance(val.value, str) and val.value == "":
-                            continue
                         self.add_operand(self.format_literal(val.value))
                     elif isinstance(val, ast.FormattedValue):
                         self.visit_formatted_value(val)

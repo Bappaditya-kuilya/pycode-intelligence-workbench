@@ -360,6 +360,26 @@ class LoopAnalyzer:
                                     False,
                                     float(exp_val),
                                 )
+                        if isinstance(stop_arg.op, ast.Pow) and not isinstance(
+                            stop_arg.right, ast.Constant
+                        ):
+                            return (
+                                "unknown",
+                                "Unknown",
+                                f"Range bound '{iterable_str}' has a variable exponent; growth cannot be classified statically.",
+                                iterable_str,
+                                False,
+                                1.0,
+                            )
+                    if isinstance(stop_arg.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                        return (
+                            "unknown",
+                            "Unknown",
+                            f"Range bound '{iterable_str}' uses unsupported arithmetic; growth cannot be classified statically.",
+                            iterable_str,
+                            False,
+                            1.0,
+                        )
 
                 symbol = self._extract_symbol(stop_arg)
                 return symbol, "O(n)", f"Range loop running {symbol} times.", iterable_str, False, 1.0

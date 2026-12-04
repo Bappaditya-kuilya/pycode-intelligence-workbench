@@ -392,11 +392,11 @@ class TestStage07HalsteadAcceptanceMatrix:
 
         assert m.distinct_operators == 4
         assert m.total_operators == 5
-        assert m.distinct_operands == 3
-        assert m.total_operands == 3
-        assert m.vocabulary == 7
-        assert m.length == 8
-        assert pytest.approx(m.volume, rel=1e-3) == 22.46
+        assert m.distinct_operands == 4
+        assert m.total_operands == 4
+        assert m.vocabulary == 8
+        assert m.length == 9
+        assert pytest.approx(m.volume, rel=1e-3) == 27.0
         assert pytest.approx(m.difficulty, rel=1e-3) == 2.00
         assert m.volume_status == "AVAILABLE"
         assert m.difficulty_status == "AVAILABLE"
@@ -412,6 +412,7 @@ class TestStage07HalsteadAcceptanceMatrix:
             "id:value": 1,
             'lit:str:">"': 1,
             "id:width": 1,
+            'lit:str:""': 1,
         }
 
     def test_case_14_chained_comparisons(self, analyzer):
