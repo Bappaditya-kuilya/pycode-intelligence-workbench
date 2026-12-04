@@ -360,9 +360,7 @@ class LoopAnalyzer:
                                     False,
                                     float(exp_val),
                                 )
-                        if isinstance(stop_arg.op, ast.Pow) and not isinstance(
-                            stop_arg.right, ast.Constant
-                        ):
+                        if not isinstance(stop_arg.right, ast.Constant):
                             return (
                                 "unknown",
                                 "Unknown",
