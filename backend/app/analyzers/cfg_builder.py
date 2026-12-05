@@ -917,16 +917,43 @@ class CFGBuilder:
 
         found = []
 
+        def contains_yield(node: ast.AST) -> bool:
+            if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
+                                 ast.DictComp, ast.GeneratorExp)):
+                return False
+
+            if isinstance(node, (ast.Yield, ast.YieldFrom)):
+                return True
+
+            return any(
+                contains_yield(child)
+                for child in ast.iter_child_nodes(node)
+            )
+
         def visit(node: ast.AST):
             if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
                                  ast.DictComp, ast.GeneratorExp)):
                 return
 
             if isinstance(node, (ast.Yield, ast.YieldFrom)):
-                # The yielded value / delegated iterable is evaluated first.
                 if node.value is not None:
                     visit(node.value)
                 found.append(node)
+                return
+
+            if isinstance(node, ast.IfExp):
+                visit(node.test)
+
+                if contains_yield(node.body) or contains_yield(node.orelse):
+                    self._add_limitation(
+                        "conditional-expression branches containing yield expressions "
+                        "are conservatively lowered; suspension behavior is not fully "
+                        "modeled, so the affected generator CFG is partial"
+                    )
+                    return
+
+                visit(node.body)
+                visit(node.orelse)
                 return
 
             for child in ast.iter_child_nodes(node):

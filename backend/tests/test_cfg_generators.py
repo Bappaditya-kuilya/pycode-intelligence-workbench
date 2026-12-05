@@ -150,3 +150,32 @@ def gen():
     cfgs = CFGBuilder.build_all(tree)
 
     assert cfgs["gen@2"].cyclomatic_status == "COMPLETE"
+
+def test_conditional_expression_yields_mark_cfg_partial():
+    _, cfg = build_generator("""
+def gen(flag):
+    value = (yield "left") if flag else (yield "right")
+""")
+
+    assert cfg.cyclomatic_status == "PARTIAL"
+    assert edge_types(cfg).count("yield_suspend") == 2
+    assert edge_types(cfg).count("yield_resume") == 2
+    assert "branch_true" in edge_types(cfg)
+    assert "branch_false" in edge_types(cfg)
+    assert any(
+        "conditional-expression branches" in item
+        for item in cfg.limitations
+    )
+
+
+def test_conditional_expression_with_one_yield_marks_cfg_partial():
+    _, cfg = build_generator("""
+def gen(flag):
+    value = (yield "left") if flag else "right"
+""")
+
+    assert cfg.cyclomatic_status == "PARTIAL"
+    assert any(
+        "conditional-expression branches" in item
+        for item in cfg.limitations
+    )
