@@ -327,6 +327,75 @@ def fib_memo(n):
 # PROPERTY & METAMORPHIC TESTS
 # ========================================================
 
+def test_keyword_only_halving_and_decrement(analyzer, parser):
+    """Keyword-only recursive arguments must be mapped to their parameters."""
+    halve_code = """
+def halve(*, n):
+    if n <= 1:
+        return 1
+    return halve(n=n // 2)
+"""
+    decrement_code = """
+def decrement(*, n):
+    if n <= 0:
+        return 0
+    return decrement(n=n - 1)
+"""
+
+    for code, expected_time, expected_stack in (
+        (halve_code, "O(log n)", "O(log n)"),
+        (decrement_code, "O(n)", "O(n)"),
+    ):
+        tree, err = parser.parse_code(code)
+        assert err is None
+        res = analyzer.analyze(tree)
+        assert res.time_complexity == expected_time
+        assert res.space_breakdown.recursion_stack == expected_stack
+
+
+def test_positional_only_variadic_and_kwargs_arguments(analyzer, parser):
+    """All Python parameter kinds participate in recursive argument mapping."""
+    posonly_code = """
+def poshalve(n, /):
+    if n <= 1:
+        return 1
+    return poshalve(n // 2)
+"""
+    varargs_code = """
+def argshalve(*args):
+    if args[0] <= 1:
+        return 1
+    return argshalve(*(args[0] // 2,))
+"""
+    kwargs_code = """
+def kwargshalve(**kwargs):
+    if kwargs["n"] <= 1:
+        return 1
+    return kwargshalve(n=kwargs["n"] // 2)
+"""
+
+    for code in (posonly_code, varargs_code, kwargs_code):
+        tree, err = parser.parse_code(code)
+        assert err is None
+        res = analyzer.analyze(tree)
+        assert res.time_complexity == "O(log n)"
+        assert res.space_breakdown.recursion_stack == "O(log n)"
+
+
+def test_mixed_keyword_and_default_argument_mapping(analyzer, parser):
+    """Defaults and mixed positional/keyword calls keep parameter dimensions separate."""
+    code = """
+def mixed(n, m=1, *, limit=1):
+    if n <= limit:
+        return 1
+    return mixed(n=n // 2, m=m - 1)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(log n)"
+
+
 def test_metamorphic_variable_renaming(analyzer, parser):
     """Renaming variables must not change derived complexity."""
     code1 = """

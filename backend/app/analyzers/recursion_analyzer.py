@@ -63,7 +63,13 @@ class RecursionAnalyzer:
         if not recursive_calls:
             return None
 
-        param_names = [arg.arg for arg in func_node.args.args]
+        param_names = (
+            [arg.arg for arg in getattr(func_node.args, "posonlyargs", [])]
+            + [arg.arg for arg in func_node.args.args]
+            + ([func_node.args.vararg.arg] if func_node.args.vararg is not None else [])
+            + [arg.arg for arg in func_node.args.kwonlyargs]
+            + ([func_node.args.kwarg.arg] if func_node.args.kwarg is not None else [])
+        )
         total_call_sites = len(recursive_calls)
 
         # 2. Calculate worst-case branching factor along any single execution path
@@ -257,12 +263,16 @@ class RecursionAnalyzer:
                         for rc in rec_calls:
                             c_p1_mod = False
                             c_p2_mod = False
-                            if rc.args and len(rc.args) > 0:
-                                a0 = rc.args[0]
+                            mapped_arguments = {
+                                parameter_name: argument
+                                for parameter_name, argument in self._iter_mapped_call_arguments(func_node, rc)
+                            }
+                            if p1 in mapped_arguments:
+                                a0 = mapped_arguments[p1]
                                 if not (isinstance(a0, ast.Name) and a0.id == p1):
                                     c_p1_mod = True
-                            if rc.args and len(rc.args) > 1:
-                                a1 = rc.args[1]
+                            if p2 in mapped_arguments:
+                                a1 = mapped_arguments[p2]
                                 if not (isinstance(a1, ast.Name) and a1.id == p2):
                                     c_p2_mod = True
 
@@ -335,7 +345,7 @@ class RecursionAnalyzer:
                             halving_vars.add(t.id)
 
         for call in recursive_calls:
-            for idx, arg in enumerate(call.args):
+            for _, arg in self._iter_mapped_call_arguments(func_node, call):
                 # Check for halving variable in argument (e.g. mid - 1, mid + 1, mid)
                 for n in ast.walk(arg):
                     if isinstance(n, ast.Name) and (n.id in halving_vars or "mid" in n.id.lower()):
@@ -377,7 +387,7 @@ class RecursionAnalyzer:
         # Check for multi-term decrement like fib(n-1) + fib(n-2) along the SAME execution path
         distinct_steps: Set[float] = set()
         for call in recursive_calls:
-            for arg in call.args:
+            for _, arg in self._iter_mapped_call_arguments(func_node, call):
                 if isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Sub):
                     if isinstance(arg.right, ast.Constant) and isinstance(arg.right.value, (int, float)):
                         distinct_steps.add(float(arg.right.value))
@@ -1194,3 +1204,58 @@ class RecursionAnalyzer:
             argument_payload_class,
             return_payload_class,
         )
+
+    def _iter_mapped_call_arguments(
+        self, func_node: ast.FunctionDef, call: ast.Call
+    ):
+        """Yield (parameter_name, argument_expression) pairs for a recursive call.
+
+        Positional arguments are mapped to positional-only and positional-or-keyword
+        parameters, keyword arguments are mapped by name, and variadic arguments are
+        mapped to *args/**kwargs.  Unpacked tuple/list literals are expanded where
+        possible; dynamic **kwargs values are mapped through the **kwargs parameter.
+        """
+        positional_params = (
+            list(getattr(func_node.args, "posonlyargs", []))
+            + list(func_node.args.args)
+        )
+        positional_names = [arg.arg for arg in positional_params]
+        kwonly_names = [arg.arg for arg in func_node.args.kwonlyargs]
+        vararg_name = func_node.args.vararg.arg if func_node.args.vararg is not None else None
+        kwarg_name = func_node.args.kwarg.arg if func_node.args.kwarg is not None else None
+
+        positional_index = 0
+        for arg in call.args:
+            if isinstance(arg, ast.Starred):
+                unpacked = arg.value
+                if isinstance(unpacked, (ast.Tuple, ast.List)):
+                    for unpacked_arg in unpacked.elts:
+                        if positional_index < len(positional_names):
+                            yield positional_names[positional_index], unpacked_arg
+                        elif vararg_name is not None:
+                            yield vararg_name, unpacked_arg
+                        positional_index += 1
+                elif vararg_name is not None:
+                    yield vararg_name, unpacked
+                continue
+
+            if positional_index < len(positional_names):
+                yield positional_names[positional_index], arg
+            elif vararg_name is not None:
+                yield vararg_name, arg
+            positional_index += 1
+
+        for keyword in call.keywords:
+            if keyword.arg is not None:
+                if keyword.arg in positional_names:
+                    yield keyword.arg, keyword.value
+                elif keyword.arg in kwonly_names:
+                    yield keyword.arg, keyword.value
+                elif kwarg_name is not None:
+                    yield kwarg_name, keyword.value
+            elif kwarg_name is not None:
+                if isinstance(keyword.value, ast.Dict):
+                    for value in keyword.value.values:
+                        yield kwarg_name, value
+                else:
+                    yield kwarg_name, keyword.value
