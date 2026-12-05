@@ -12,6 +12,61 @@ from app.analyzers.function_index import (
 Walker = Callable[..., Iterator[ast.AST]]
 
 
+def _merge_type_environments(envs: List[Dict[str, str]]) -> Dict[str, str]:
+    """Merge inferred local types, making disagreements conservative."""
+    if not envs:
+        return {}
+
+    keys = set().union(*(env.keys() for env in envs))
+    merged: Dict[str, str] = {}
+    for key in keys:
+        types = [env.get(key, "unknown") for env in envs]
+        merged[key] = types[0] if all(t == types[0] for t in types) else "unknown"
+    return merged
+
+
+def _constant_iter_size(node: ast.AST) -> Optional[int]:
+    """Return a proven literal iteration count, or None when unknown."""
+    if isinstance(node, ast.List):
+        return len(node.elts)
+    if isinstance(node, ast.Tuple):
+        return len(node.elts)
+    if isinstance(node, ast.Set):
+        return len(node.elts)
+    if isinstance(node, ast.Dict):
+        return len(node.keys)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+        return len(node.value)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "range":
+        args = [_constant_int_value(arg) for arg in node.args]
+        if any(arg is None for arg in args):
+            return None
+        if len(args) == 1:
+            return max(0, len(range(args[0])))
+        if len(args) == 2:
+            return max(0, len(range(args[0], args[1])))
+        if len(args) == 3:
+            step = args[2]
+            if step == 0:
+                return None
+            return max(0, len(range(args[0], args[1], step)))
+    return None
+
+
+def _constant_bool_value(node: Optional[ast.AST]) -> Optional[bool]:
+    """Return a proven boolean condition value, or None when unknown."""
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            return node.value
+        if node.value is None:
+            return False
+        if isinstance(node.value, (int, float, str, bytes)):
+            return bool(node.value)
+    return None
+
+
 class OperationReport:
     def __init__(self):
         self.operations: List[Dict[str, Any]] = []
@@ -612,6 +667,11 @@ class OperationAnalyzer:
                                 )
 
         def process_statement(stmt: ast.stmt, current_env: Dict[str, str]):
+            """Process one statement and return (fallthrough outcomes, exit envs).
+
+            Exit environments are used for control-flow-sensitive loop merges.
+            The normal outcome is represented as a mutation of ``current_env``.
+            """
             # Track variable types from assignments
             if isinstance(stmt, ast.AnnAssign):
                 ann_type = LocalTypeInference.infer_annotation_type(stmt.annotation)
@@ -620,15 +680,17 @@ class OperationAnalyzer:
                 if isinstance(stmt.target, ast.Name):
                     current_env[stmt.target.id] = chosen
                 inspect_node_operations(stmt, current_env)
+                return {"normal"}, {}
 
-            elif isinstance(stmt, ast.Assign):
+            if isinstance(stmt, ast.Assign):
                 val_type = LocalTypeInference.infer_expr_type(stmt.value, current_env)
                 for t in stmt.targets:
                     if isinstance(t, ast.Name):
                         current_env[t.id] = val_type
                 inspect_node_operations(stmt, current_env)
+                return {"normal"}, {}
 
-            elif isinstance(stmt, ast.AugAssign):
+            if isinstance(stmt, ast.AugAssign):
                 in_loop = id(stmt) in loop_nodes
                 lineno = getattr(stmt, "lineno", 0)
 
@@ -646,42 +708,188 @@ class OperationAnalyzer:
                             "and copying (O(n²)); consider accumulating parts in a list and using ''.join(...) for linear O(n) performance."
                         )
                 inspect_node_operations(stmt, current_env)
+                return {"normal"}, {}
 
-            elif isinstance(stmt, ast.If):
+            if isinstance(stmt, ast.If):
                 inspect_node_operations(stmt.test, current_env)
-                # Process then and else branches with branching envs
+
                 then_env = current_env.copy()
-                for sub in stmt.body:
-                    process_statement(sub, then_env)
+                then_outcomes, then_exits = process_statements(stmt.body, then_env)
 
                 else_env = current_env.copy()
-                for sub in stmt.orelse:
-                    process_statement(sub, else_env)
+                else_outcomes, else_exits = process_statements(stmt.orelse, else_env)
 
-                # Merge envs conservatively
-                all_keys = set(then_env.keys()) | set(else_env.keys())
-                for k in all_keys:
-                    t1 = then_env.get(k, "unknown")
-                    t2 = else_env.get(k, "unknown")
-                    current_env[k] = t1 if t1 == t2 else "unknown"
+                outcomes = set()
+                exits: Dict[str, Dict[str, str]] = {}
 
-            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                if "normal" in then_outcomes:
+                    outcomes.add("normal")
+                if "normal" in else_outcomes:
+                    outcomes.add("normal")
+
+                normal_envs = []
+                if "normal" in then_outcomes:
+                    normal_envs.append(then_env)
+                if "normal" in else_outcomes:
+                    normal_envs.append(else_env)
+                if normal_envs:
+                    merged_normal = _merge_type_environments(normal_envs)
+                    current_env.clear()
+                    current_env.update(merged_normal)
+
+                for kind in ("break", "continue", "return"):
+                    kind_envs = []
+                    if kind in then_exits:
+                        kind_envs.append(then_exits[kind])
+                    if kind in else_exits:
+                        kind_envs.append(else_exits[kind])
+                    if kind_envs:
+                        exits[kind] = _merge_type_environments(kind_envs)
+                        outcomes.add(kind)
+                return outcomes, exits
+
+            if isinstance(stmt, (ast.Break, ast.Continue, ast.Return)):
+                inspect_node_operations(stmt, current_env)
+                if isinstance(stmt, ast.Break):
+                    return set(), {"break": current_env.copy()}
+                if isinstance(stmt, ast.Continue):
+                    return set(), {"continue": current_env.copy()}
+                return set(), {"return": current_env.copy()}
+
+            if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                pre_env = current_env.copy()
+
                 if isinstance(stmt, (ast.For, ast.AsyncFor)):
                     inspect_node_operations(stmt.iter, current_env)
-                elif isinstance(stmt, ast.While):
+                    iter_count = _constant_iter_size(stmt.iter)
+                    body_entry = pre_env.copy()
+                    # Assigning the loop target overwrites the previous local type.
+                    if isinstance(stmt.target, ast.Name):
+                        body_entry[stmt.target.id] = "unknown"
+                    elif isinstance(stmt.target, (ast.Tuple, ast.List)):
+                        for target in ast.walk(stmt.target):
+                            if isinstance(target, ast.Name):
+                                body_entry[target.id] = "unknown"
+                else:
                     inspect_node_operations(stmt.test, current_env)
-                for sub in stmt.body:
-                    process_statement(sub, current_env)
-                for sub in stmt.orelse:
-                    process_statement(sub, current_env)
+                    iter_count = None
+                    body_entry = pre_env.copy()
+                    while_constant = _constant_bool_value(stmt.test)
 
-            else:
-                inspect_node_operations(stmt, current_env)
+                body_env = body_entry.copy()
+                body_outcomes, body_exits = process_statements(stmt.body, body_env)
+
+                break_envs = []
+                if "break" in body_exits:
+                    break_envs.append(body_exits["break"])
+
+                normal_loop_envs = []
+                if "normal" in body_outcomes or "continue" in body_outcomes:
+                    normal_loop_envs.append(body_env)
+
+                post_loop_envs = []
+                if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    if iter_count != 0:
+                        # Unknown iteration counts retain the pre-loop path; literals
+                        # with a proven positive count do not.
+                        if iter_count is None:
+                            post_loop_envs.append(pre_env)
+                        post_loop_envs.extend(normal_loop_envs)
+                        post_loop_envs.extend(break_envs)
+                    else:
+                        post_loop_envs.append(pre_env)
+
+                    no_break_envs = []
+                    if iter_count == 0:
+                        no_break_envs.append(pre_env)
+                    elif iter_count is not None:
+                        no_break_envs.extend(normal_loop_envs)
+                    else:
+                        no_break_envs.append(pre_env)
+                        no_break_envs.extend(normal_loop_envs)
+
+                    else_env = _merge_type_environments(no_break_envs) if no_break_envs else pre_env.copy()
+                    else_outcomes, else_exits = process_statements(stmt.orelse, else_env)
+                    if "normal" in else_outcomes:
+                        post_loop_envs.append(else_env)
+
+                else:
+                    if while_constant is False:
+                        post_loop_envs.append(pre_env)
+                        else_env = pre_env.copy()
+                        else_outcomes, else_exits = process_statements(stmt.orelse, else_env)
+                        if "normal" in else_outcomes:
+                            post_loop_envs.append(else_env)
+                    elif while_constant is True:
+                        post_loop_envs.extend(normal_loop_envs)
+                        post_loop_envs.extend(break_envs)
+                        else_env = pre_env.copy()
+                        else_outcomes, else_exits = {"normal"}, {}
+                        # A literal-True while never reaches orelse unless it breaks;
+                        # that path is represented by break_envs above.
+                        if break_envs:
+                            else_outcomes = set()
+                    else:
+                        post_loop_envs.append(pre_env)
+                        post_loop_envs.extend(normal_loop_envs)
+                        post_loop_envs.extend(break_envs)
+                        no_break_envs = [pre_env]
+                        no_break_envs.extend(normal_loop_envs)
+                        else_env = _merge_type_environments(no_break_envs)
+                        else_outcomes, else_exits = process_statements(stmt.orelse, else_env)
+                        if "normal" in else_outcomes:
+                            post_loop_envs.append(else_env)
+
+                if post_loop_envs:
+                    merged_post = _merge_type_environments(post_loop_envs)
+                else:
+                    merged_post = pre_env
+                current_env.clear()
+                current_env.update(merged_post)
+
+                exits = {}
+                if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    if "return" in body_exits:
+                        exits["return"] = body_exits["return"]
+                    if stmt.orelse and "return" in else_exits:
+                        exits["return"] = else_exits["return"]
+                else:
+                    if "return" in body_exits:
+                        exits["return"] = body_exits["return"]
+                    if 'else_outcomes' in locals() and stmt.orelse and "return" in else_exits:
+                        exits["return"] = else_exits["return"]
+
+                return {"normal"}, exits
+
+            inspect_node_operations(stmt, current_env)
+            return {"normal"}, {}
+
+        def process_statements(statements: List[ast.stmt], current_env: Dict[str, str]):
+            """Process a statement list and collect normal/control-flow exit states."""
+            outcomes = {"normal"}
+            exits: Dict[str, Dict[str, str]] = {}
+
+            for sub in statements:
+                if "normal" not in outcomes:
+                    break
+                sub_outcomes, sub_exits = process_statement(sub, current_env)
+
+                outcomes = set(sub_outcomes)
+                for kind, env in sub_exits.items():
+                    if kind in exits:
+                        exits[kind] = _merge_type_environments([exits[kind], env])
+                    else:
+                        exits[kind] = env.copy()
+                    outcomes.add(kind)
+
+            if "normal" not in outcomes:
+                # There is no fallthrough path after a terminating statement.
+                return outcomes, exits
+            return {"normal"}, exits
 
         for stmt in statements:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                # Body deferred / analysed as its own scope; definition-time
-                # expressions still run here.
+                # Deferred scopes: only definition-time expressions run here.
                 inspect_node_operations(stmt, env)
                 continue
             process_statement(stmt, env)

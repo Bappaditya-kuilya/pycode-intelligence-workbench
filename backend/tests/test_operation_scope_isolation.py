@@ -806,3 +806,61 @@ def test_nested_function_annotation_behavior_is_preserved():
     _, fa = _analyses(ANNOTATED)
     assert "Sequential call to 'sorted' (O(n log n))" in fa["outer"]["patterns"]
     assert fa["outer"]["analysis_status"] == "COMPLETE"
+
+
+# ------------------------------------------------------------------------------
+# Loop post-state type inference (possibly-zero-iteration paths)
+# ------------------------------------------------------------------------------
+
+
+def test_unknown_for_loop_preserves_pre_loop_membership_type():
+    tree = _tree("""
+        def contains(items, reset_events, needle):
+            target = list(items)
+            for event in reset_events:
+                target = set()
+            return needle in target
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "contains"))
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership and membership[-1]["cost"] == "O(n)"
+
+
+def test_constant_empty_for_loop_preserves_pre_loop_type():
+    tree = _tree("""
+        def check(items, needle):
+            target = set(items)
+            for event in []:
+                target = list()
+            return needle in target
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "check"))
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership and membership[-1]["cost"] == "O(1)"
+
+
+def test_loop_list_to_set_reassignment_becomes_unknown():
+    tree = _tree("""
+        def check(items, needle):
+            target = list(items)
+            for event in items:
+                target = set()
+            return needle in target
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "check"))
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership and membership[-1]["cost"] == "O(n)"
+
+
+def test_constant_positive_loop_with_break_merges_break_and_body_paths():
+    tree = _tree("""
+        def check(items, needle):
+            target = set(items)
+            for event in [1]:
+                target = list()
+                break
+            return needle in target
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "check"))
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership and membership[-1]["cost"] == "O(n)"
