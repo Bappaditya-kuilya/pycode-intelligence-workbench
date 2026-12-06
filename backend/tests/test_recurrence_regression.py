@@ -460,3 +460,57 @@ def fib(n):
     assert analyzer.analyze(parser.parse_code(stdlib_cache_code)[0]).time_complexity == "O(n)"
     assert analyzer.analyze(parser.parse_code(stdlib_lru_code)[0]).time_complexity == "O(n)"
 
+    # Aliased imports of functools.cache and functools.lru_cache
+    aliased_cache_code = """
+from functools import cache as memo
+
+@memo
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+"""
+    aliased_lru_code = """
+from functools import lru_cache as lru_memo
+
+@lru_memo(maxsize=None)
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+"""
+    assert rec.analyze(parser.parse_code(aliased_cache_code)[0])[0].has_memoization is True
+    assert rec.analyze(parser.parse_code(aliased_lru_code)[0])[0].has_memoization is True
+    assert analyzer.analyze(parser.parse_code(aliased_cache_code)[0]).time_complexity == "O(n)"
+    assert analyzer.analyze(parser.parse_code(aliased_lru_code)[0]).time_complexity == "O(n)"
+
+    # Rebound imported decorator name must not activate memoization
+    rebound_cache_code = """
+from functools import cache
+cache = lambda fn: fn
+
+@cache
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+"""
+    assert rec.analyze(parser.parse_code(rebound_cache_code)[0])[0].has_memoization is False
+
+    # Unresolved external cache-like decorator must mark analysis PARTIAL
+    external_cache_code = """
+from custom_cache import cache_control
+
+@cache_control
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+"""
+    assert rec.analyze(parser.parse_code(external_cache_code)[0])[0].has_memoization is False
+    ext_res = analyzer.analyze(parser.parse_code(external_cache_code)[0])
+    fib_analysis = next(f for f in ext_res.function_analyses if f["name"] == "fib")
+    assert fib_analysis["analysis_status"] == "PARTIAL"
+    assert fib_analysis["analysis_complete"] is False
+
+
