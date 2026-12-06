@@ -1,7 +1,9 @@
 import ast
 from typing import Dict, Any, List, Optional, Tuple, Set
 from app.analyzers.complexity_classes import ComplexityClass
-from app.analyzers.recurrence_solver import RecurrenceRelation, RecurrenceSolver
+from app.analyzers.function_index import iter_execution_nodes
+from app.analyzers.operation_analyzer import _constant_int_value
+from app.analyzers.recurrence_solver import LoopBranching, RecurrenceRelation, RecurrenceSolver
 
 
 class RecursionCallSite:
@@ -86,6 +88,9 @@ class RecursionAnalyzer:
 
         if in_loop:
             reduction_type = "in_loop"
+            loop_branching = self._derive_loop_branching(func_node, recursive_calls, module_node)
+        else:
+            loop_branching = None
 
         # 6. Check for leaf output materialization and full output retention
         # e.g. result.append(list(current)) -> leaf output work O(n), retains all outputs
@@ -139,6 +144,7 @@ class RecursionAnalyzer:
             argument_payload_class=arg_payload,
             return_payload_class=ret_payload,
             has_cross_role_alias=has_cross_role_alias,
+            loop_branching=loop_branching,
         )
 
         return rel
@@ -196,6 +202,104 @@ class RecursionAnalyzer:
                                 bound = ast.unparse(node.iter.args[-1]) if hasattr(ast, "unparse") else "n"
                         return True, bound
         return False, None
+
+    def _derive_loop_branching(
+        self, func_node: ast.FunctionDef, recursive_calls: List[ast.Call], module_node: Optional[ast.AST]
+    ) -> LoopBranching:
+        """Prove cardinality for a single, unconditionally iterated recursive loop."""
+        if (not isinstance(func_node, ast.FunctionDef) or not isinstance(module_node, ast.Module)
+                or func_node not in module_node.body):
+            return None
+
+        loops = [
+            stmt for stmt in func_node.body
+            if isinstance(stmt, ast.For) and set(recursive_calls).issubset(iter_execution_nodes(stmt.body))
+        ]
+        if len(loops) != 1:
+            return None
+
+        loop = loops[0]
+        iterable = loop.iter
+        if not (isinstance(iterable, ast.Call) and isinstance(iterable.func, ast.Name)
+                and iterable.func.id == "range" and 1 <= len(iterable.args) <= 3 and not iterable.keywords):
+            return None
+
+        shadowed, _, _, _, _ = self._collect_shadowed_builtins_and_sys(func_node, module_node)
+        if "range" in shadowed or any(
+            isinstance(node, ast.Name) and node.id == "range" and isinstance(node.ctx, (ast.Store, ast.Del))
+            for node in iter_execution_nodes(module_node.body, scope="module")
+        ):
+            return None
+
+        args = iterable.args
+        start = 0 if len(args) == 1 else _constant_int_value(args[0])
+        stop = args[0] if len(args) == 1 else args[1]
+        step = _constant_int_value(args[2]) if len(args) == 3 else 1
+        if start is None or step is None or step == 0:
+            return None
+
+        stop_value = _constant_int_value(stop)
+        iterations = None
+        if stop_value is not None:
+            try:
+                iterations = len(range(start, stop_value, step))
+            except OverflowError:
+                return None
+            if not iterations:
+                return 0
+
+        if func_node.args.posonlyargs or not func_node.args.args:
+            return None
+        parameter = func_node.args.args[0].arg
+        for node in iter_execution_nodes(func_node.body):
+            if isinstance(node, (ast.Yield, ast.YieldFrom)):
+                return None
+            if (isinstance(node, ast.Name) and node.id in (parameter, func_node.name)
+                    and isinstance(node.ctx, (ast.Store, ast.Del))):
+                return None
+
+        straight_line = (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Pass)
+        prefix = func_node.body[:func_node.body.index(loop)]
+        base_cases = [stmt for stmt in prefix if self._is_countdown_base_case(stmt, parameter)]
+        if any(not isinstance(stmt, straight_line) and stmt not in base_cases for stmt in prefix):
+            return None
+        # These straight-line statements make each recursive call run once per iteration.
+        if any(not isinstance(stmt, straight_line) for stmt in loop.body):
+            return None
+        if any(isinstance(node, (ast.BoolOp, ast.IfExp, ast.comprehension, ast.Lambda, ast.Yield, ast.YieldFrom))
+               for node in ast.walk(loop)):
+            return None
+        for call in recursive_calls:
+            arg = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == parameter), None)
+            if not (isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Sub)
+                    and isinstance(arg.left, ast.Name) and arg.left.id == parameter
+                    and _constant_int_value(arg.right) == 1):
+                return None
+
+        if iterations is not None:
+            # A constant-sized loop needs a base case before recursion starts.
+            if not base_cases:
+                return None
+            branches = iterations * len(recursive_calls)
+            # ComplexityClass stores numeric exponential bases as floats.
+            return branches if int(float(branches)) == branches else None
+
+        if (start, step, len(recursive_calls)) == (0, 1, 1) and isinstance(stop, ast.Name) and stop.id == parameter:
+            return "input_size"
+        return None
+
+    @staticmethod
+    def _is_countdown_base_case(stmt: ast.stmt, parameter: str) -> bool:
+        if (not isinstance(stmt, ast.If) or stmt.orelse or len(stmt.body) != 1
+                or not isinstance(stmt.body[0], ast.Return)):
+            return False
+        condition = stmt.test
+        return (
+            isinstance(condition, ast.Compare) and len(condition.ops) == 1
+            and isinstance(condition.ops[0], (ast.Eq, ast.Lt, ast.LtE))
+            and isinstance(condition.left, ast.Name) and condition.left.id == parameter
+            and _constant_int_value(condition.comparators[0]) is not None
+        )
 
     def _detect_memoization(
         self, func_node: ast.FunctionDef, param_names: List[str], worst_case_branches: int = 1
@@ -449,70 +553,10 @@ class RecursionAnalyzer:
             self._collect_shadowed_builtins_and_sys(func_node, module_node)
         )
 
-        for stmt in func_node.body:
-            # 1. Explicit deletion: del x, y
-            if isinstance(stmt, ast.Delete):
-                for target in stmt.targets:
-                    if isinstance(target, ast.Name):
-                        var_to_allocs.pop(target.id, None)
-
-            # 2. Assignment: target = value
-            elif isinstance(stmt, ast.Assign):
-                # Heap store: obj.attr = x or container[i] = x
-                is_heap_store = any(isinstance(t, (ast.Attribute, ast.Subscript)) for t in stmt.targets)
-                if is_heap_store:
-                    for child in ast.walk(stmt.value):
-                        if isinstance(child, ast.Name) and child.id in var_to_allocs:
-                            escaped_allocs.update(var_to_allocs[child.id])
-                else:
-                    alloc_info = self._evaluate_allocation_node(stmt.value, func_name=func_name)
-                    if alloc_info:
-                        aid = next_alloc_id
-                        next_alloc_id += 1
-                        allocations[aid] = alloc_info.cost
-                        alloc_metadata[aid] = alloc_info
-                        for t in stmt.targets:
-                            if isinstance(t, ast.Name):
-                                var_to_allocs[t.id] = {aid}
-                    elif isinstance(stmt.value, ast.Name) and stmt.value.id in var_to_allocs:
-                        # Direct or chained aliasing: alias = source
-                        src_allocs = set(var_to_allocs[stmt.value.id])
-                        for t in stmt.targets:
-                            if isinstance(t, ast.Name):
-                                var_to_allocs[t.id] = set(src_allocs)
-                    else:
-                        # Reassignment to other value / None / literal
-                        for t in stmt.targets:
-                            if isinstance(t, ast.Name):
-                                var_to_allocs.pop(t.id, None)
-
-            # 3. Annotated assignment: target: Type = value
-            elif isinstance(stmt, ast.AnnAssign) and stmt.value:
-                if isinstance(stmt.target, (ast.Attribute, ast.Subscript)):
-                    for child in ast.walk(stmt.value):
-                        if isinstance(child, ast.Name) and child.id in var_to_allocs:
-                            escaped_allocs.update(var_to_allocs[child.id])
-                else:
-                    alloc_info = self._evaluate_allocation_node(stmt.value, func_name=func_name)
-                    if alloc_info and isinstance(stmt.target, ast.Name):
-                        aid = next_alloc_id
-                        next_alloc_id += 1
-                        allocations[aid] = alloc_info.cost
-                        alloc_metadata[aid] = alloc_info
-                        var_to_allocs[stmt.target.id] = {aid}
-                    elif isinstance(stmt.value, ast.Name) and stmt.value.id in var_to_allocs and isinstance(stmt.target, ast.Name):
-                        var_to_allocs[stmt.target.id] = set(var_to_allocs[stmt.value.id])
-                    elif isinstance(stmt.target, ast.Name):
-                        var_to_allocs.pop(stmt.target.id, None)
-
-            # 4. Global / Nonlocal
-            elif isinstance(stmt, (ast.Global, ast.Nonlocal)):
-                for name in stmt.names:
-                    if name in var_to_allocs:
-                        escaped_allocs.update(var_to_allocs[name])
-
-            # 5. Method and external calls: container appends or unknown function invocations
-            for child in ast.walk(stmt):
+        def _process_call_expr(expr: Optional[ast.AST]) -> None:
+            if expr is None:
+                return
+            for child in self._walk_local_scope(expr):
                 if isinstance(child, ast.Call):
                     if isinstance(child.func, ast.Attribute) and child.func.attr in ("append", "extend", "insert", "add", "update"):
                         for a in child.args:
@@ -534,18 +578,11 @@ class RecursionAnalyzer:
                                     escaped_allocs.update(var_to_allocs[sub.id])
                     elif cname == "print":
                         if "print" in shadowed_builtins or is_uncertain:
-                            # Locally or module-shadowed print function or uncertain built-ins escapes arguments
                             for a in all_call_args:
                                 for sub in ast.walk(a):
                                     if isinstance(sub, ast.Name) and sub.id in var_to_allocs:
                                         escaped_allocs.update(var_to_allocs[sub.id])
                         else:
-                            # Unshadowed built-in print:
-                            # In Python, print(*args, file=stream) serializes objects to strings via str() / repr()
-                            # and passes the resulting string to stream.write(s). The original container object itself
-                            # is NOT passed to the stream writer and does not escape to the stream buffer.
-                            # The original object ONLY escapes if evaluating __str__ / __repr__ executes arbitrary
-                            # user code (i.e. not an exact built-in collection or contains non-primitive scalar elements).
                             for a in all_call_args:
                                 for sub in ast.walk(a):
                                     if isinstance(sub, ast.Name) and sub.id in var_to_allocs:
@@ -558,13 +595,11 @@ class RecursionAnalyzer:
                                             escaped_allocs.update(aids)
                     elif cname in ("len", "id", "type"):
                         if cname in shadowed_builtins or is_uncertain:
-                            # Locally or module-shadowed callable or uncertain built-ins escapes arguments
                             for a in all_call_args:
                                 for sub in ast.walk(a):
                                     if isinstance(sub, ast.Name) and sub.id in var_to_allocs:
                                         escaped_allocs.update(var_to_allocs[sub.id])
                         elif cname == "len":
-                            # Built-in len() is non-escaping ONLY on exact supported built-in collections
                             for a in all_call_args:
                                 for sub in ast.walk(a):
                                     if isinstance(sub, ast.Name) and sub.id in var_to_allocs:
@@ -575,14 +610,134 @@ class RecursionAnalyzer:
                                         ):
                                             escaped_allocs.update(aids)
                         else:
-                            # id() and type() on unshadowed built-in are strictly non-escaping
                             pass
                     else:
-                        # External or unresolved function/method invocation: conservatively treat arguments as escaped.
                         for a in all_call_args:
                             for sub in ast.walk(a):
                                 if isinstance(sub, ast.Name) and sub.id in var_to_allocs:
                                     escaped_allocs.update(var_to_allocs[sub.id])
+
+        def _visit_suite(stmts: List[ast.stmt], in_conditional: bool = False) -> None:
+            nonlocal next_alloc_id
+            for stmt in stmts:
+                # Never descend into nested callable/class definitions for local frame accounting
+                if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+
+                # 1. Explicit deletion: del x, y
+                if isinstance(stmt, ast.Delete):
+                    if not in_conditional:
+                        for target in stmt.targets:
+                            if isinstance(target, ast.Name):
+                                var_to_allocs.pop(target.id, None)
+
+                # 2. Assignment: target = value
+                elif isinstance(stmt, ast.Assign):
+                    is_heap_store = any(isinstance(t, (ast.Attribute, ast.Subscript)) for t in stmt.targets)
+                    if is_heap_store:
+                        for child in ast.walk(stmt.value):
+                            if isinstance(child, ast.Name) and child.id in var_to_allocs:
+                                escaped_allocs.update(var_to_allocs[child.id])
+                    else:
+                        alloc_info = self._evaluate_allocation_node(stmt.value, func_name=func_name)
+                        if alloc_info:
+                            aid = next_alloc_id
+                            next_alloc_id += 1
+                            allocations[aid] = alloc_info.cost
+                            alloc_metadata[aid] = alloc_info
+                            for t in stmt.targets:
+                                if isinstance(t, ast.Name):
+                                    if in_conditional:
+                                        var_to_allocs.setdefault(t.id, set()).add(aid)
+                                    else:
+                                        var_to_allocs[t.id] = {aid}
+                        elif isinstance(stmt.value, ast.Name) and stmt.value.id in var_to_allocs:
+                            src_allocs = set(var_to_allocs[stmt.value.id])
+                            for t in stmt.targets:
+                                if isinstance(t, ast.Name):
+                                    if in_conditional:
+                                        var_to_allocs.setdefault(t.id, set()).update(src_allocs)
+                                    else:
+                                        var_to_allocs[t.id] = set(src_allocs)
+                        elif not in_conditional:
+                            for t in stmt.targets:
+                                if isinstance(t, ast.Name):
+                                    var_to_allocs.pop(t.id, None)
+                    _process_call_expr(stmt.value)
+                    continue
+
+                # 3. Annotated assignment: target: Type = value
+                elif isinstance(stmt, ast.AnnAssign) and stmt.value:
+                    if isinstance(stmt.target, (ast.Attribute, ast.Subscript)):
+                        for child in ast.walk(stmt.value):
+                            if isinstance(child, ast.Name) and child.id in var_to_allocs:
+                                escaped_allocs.update(var_to_allocs[child.id])
+                    else:
+                        alloc_info = self._evaluate_allocation_node(stmt.value, func_name=func_name)
+                        if alloc_info and isinstance(stmt.target, ast.Name):
+                            aid = next_alloc_id
+                            next_alloc_id += 1
+                            allocations[aid] = alloc_info.cost
+                            alloc_metadata[aid] = alloc_info
+                            if in_conditional:
+                                var_to_allocs.setdefault(stmt.target.id, set()).add(aid)
+                            else:
+                                var_to_allocs[stmt.target.id] = {aid}
+                        elif isinstance(stmt.value, ast.Name) and stmt.value.id in var_to_allocs and isinstance(stmt.target, ast.Name):
+                            if in_conditional:
+                                var_to_allocs.setdefault(stmt.target.id, set()).update(var_to_allocs[stmt.value.id])
+                            else:
+                                var_to_allocs[stmt.target.id] = set(var_to_allocs[stmt.value.id])
+                        elif not in_conditional and isinstance(stmt.target, ast.Name):
+                            var_to_allocs.pop(stmt.target.id, None)
+                    _process_call_expr(stmt.value)
+                    continue
+
+                # 4. Global / Nonlocal
+                elif isinstance(stmt, (ast.Global, ast.Nonlocal)):
+                    for name in stmt.names:
+                        if name in var_to_allocs:
+                            escaped_allocs.update(var_to_allocs[name])
+
+                # 5. Compound control-flow suites: recurse into owned executable suites
+                elif isinstance(stmt, ast.If):
+                    _process_call_expr(stmt.test)
+                    _visit_suite(stmt.body, in_conditional=True)
+                    _visit_suite(stmt.orelse, in_conditional=True)
+                    continue
+                elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    _process_call_expr(stmt.iter)
+                    _visit_suite(stmt.body, in_conditional=True)
+                    _visit_suite(stmt.orelse, in_conditional=True)
+                    continue
+                elif isinstance(stmt, ast.While):
+                    _process_call_expr(stmt.test)
+                    _visit_suite(stmt.body, in_conditional=True)
+                    _visit_suite(stmt.orelse, in_conditional=True)
+                    continue
+                elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    for item in stmt.items:
+                        _process_call_expr(item.context_expr)
+                    _visit_suite(stmt.body, in_conditional=in_conditional)
+                    continue
+                elif isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+                    _visit_suite(stmt.body, in_conditional=True)
+                    for handler in stmt.handlers:
+                        _visit_suite(handler.body, in_conditional=True)
+                    _visit_suite(stmt.orelse, in_conditional=True)
+                    _visit_suite(stmt.finalbody, in_conditional=in_conditional)
+                    continue
+                elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                    _process_call_expr(stmt.subject)
+                    for case in stmt.cases:
+                        _process_call_expr(case.guard)
+                        _visit_suite(case.body, in_conditional=True)
+                    continue
+
+                # 6. Other simple statements (Expr, Return, etc.): inspect call arguments
+                _process_call_expr(stmt)
+
+        _visit_suite(func_node.body, in_conditional=False)
 
         # 6. Check all return and yield statements across branches for returned allocations (which escape into caller/cache)
         for node in ast.walk(func_node):
@@ -714,7 +869,7 @@ class RecursionAnalyzer:
         is_redirected: bool = False
         is_uncertain: bool = False
 
-        builtins_tracked = ("len", "id", "type", "print")
+        builtins_tracked = ("len", "id", "type", "print", "range")
 
         # 1. Inspect module-level imports and assignments if module AST is available
         if module_node and isinstance(module_node, ast.Module):

@@ -1,6 +1,8 @@
 import math
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, List, Literal, Optional
 from app.analyzers.complexity_classes import ComplexityClass
+
+LoopBranching = int | Literal["input_size"] | None
 
 
 class RecurrenceRelation:
@@ -30,6 +32,7 @@ class RecurrenceRelation:
         argument_payload_class: Optional[ComplexityClass] = None,
         return_payload_class: Optional[ComplexityClass] = None,
         has_cross_role_alias: bool = False,
+        loop_branching: LoopBranching = None,
     ):
         self.func_name = func_name
         self.branching_factor = branching_factor
@@ -43,6 +46,7 @@ class RecurrenceRelation:
         self.leaf_output_work = leaf_output_work
         self.retains_all_outputs = retains_all_outputs
         self.recursion_inside_loop_size = recursion_inside_loop_size
+        self.loop_branching = loop_branching
         self.is_bounded_cache = is_bounded_cache
         self.local_allocation_work = local_allocation_work
         self.allocation_released_before_recursion = allocation_released_before_recursion
@@ -113,7 +117,7 @@ class RecurrenceSolver:
             cls._solve_memoized(rel, var)
             return rel
 
-        # 2. Recursive call inside a loop -> T(n) = n * T(n-1) => O(n!)
+        # 2. Recursive calls repeated by a loop
         if rel.reduction_type == "in_loop":
             cls._solve_in_loop(rel, var)
             return rel
@@ -222,7 +226,7 @@ class RecurrenceSolver:
         # e.g., T(n) = 2T(n-1) + O(1) -> Θ(2^n)
         # e.g., T(n) = 3T(n-1) + O(1) -> Θ(3^n)
         base = float(a) ** (1.0 / b)
-        rel.traversal_complexity = ComplexityClass.exponential(base=base)
+        rel.traversal_complexity = ComplexityClass.exponential(base=base, var=var)
         rel.solved_complexity = rel.traversal_complexity
 
         rel.derivation_steps = [
@@ -396,10 +400,35 @@ class RecurrenceSolver:
 
     @classmethod
     def _solve_in_loop(cls, rel: RecurrenceRelation, var: str):
-        # Recursion inside a loop of size n: T(n) = n * T(n-1) + O(1) => O(n!)
-        loop_var = rel.recursion_inside_loop_size or var
-        rel.recurrence_str = f"T({var}) = {loop_var} * T({var} - 1) + Θ(1)"
+        branching = rel.loop_branching
+        local_work = rel.local_work.tight_bound if rel.local_work.is_tight else rel.local_work.big_o
+        if branching is None:
+            reason = "Recursive loop branching could not be proven from the loop cardinality and recursive call paths."
+            unknown = ComplexityClass.unknown("unresolved recursive loop branching")
+            rel.recurrence_str = f"T({var}) = b(...) * T(...) + {local_work}"
+            rel.solved_complexity = rel.traversal_complexity = unknown
+            rel.stack_depth_class = rel.active_frames_class = unknown
+            rel.auxiliary_space_class = rel.total_retained_space_class = unknown
+            rel.confidence = "LOW"
+            rel.derivation_steps = rel.confidence_reasons = [reason]
+            return
+
+        if isinstance(branching, int):
+            rel.branching_factor = branching
+            if branching == 0:
+                rel.recurrence_str = f"T({var}) = {local_work}"
+                rel.solved_complexity = rel.traversal_complexity = rel.local_work
+                rel.is_solved = True
+                rel.derivation_steps = ["The recursive loop has zero iterations, so only local work executes."]
+            else:
+                rel.step_size = 1.0
+                cls._solve_linear_decrement(rel, var)
+                rel.confidence_reasons.insert(0, f"The fixed loop cardinality yields {branching} recursive calls per frame.")
+            return
+
+        rel.recurrence_str = f"T({var}) = {var} * T({var} - 1) + {local_work}"
         rel.stack_depth_class = ComplexityClass.linear(var)
+        rel.active_frames_class = rel.stack_depth_class
         rel.auxiliary_space_class = ComplexityClass.linear(var)
         rel.solved_complexity = ComplexityClass.factorial(var)
         rel.traversal_complexity = rel.solved_complexity
@@ -409,13 +438,13 @@ class RecurrenceSolver:
         rel.confidence = "HIGH"
         rel.derivation_steps = [
             f"Extracted factorial recurrence: {rel.recurrence_str}.",
-            f"Loop of size {loop_var} invokes recursive subproblem with decremented input size ({var} - 1).",
-            "At depth k, the branching factor is (n - k), generating n * (n - 1) * ... * 1 = n! total leaf calls.",
-            "Asymptotic time complexity is Θ(n!) with Θ(n) stack depth.",
+            f"Each of the {var} loop iterations invokes one subproblem of size ({var} - 1).",
+            f"Multiplying the branching factors across the levels gives {var}! leaf calls.",
+            f"Time complexity is {rel.solved_complexity.tight_bound} with Θ({var}) stack depth.",
         ]
         rel.confidence_reasons = [
-            f"Loop bounding variable '{loop_var}' encloses recursive call.",
-            "Factorial product expansion across n levels.",
+            f"Loop cardinality is tied to the decreasing parameter '{var}'.",
+            "Exactly one recursive invocation executes per loop iteration.",
         ]
 
     @classmethod
