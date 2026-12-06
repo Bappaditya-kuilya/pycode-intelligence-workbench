@@ -864,3 +864,64 @@ def test_constant_positive_loop_with_break_merges_break_and_body_paths():
     report = OperationAnalyzer().analyze(_func(tree, "check"))
     membership = [op for op in report.operations if op["name"] == "membership"]
     assert membership and membership[-1]["cost"] == "O(n)"
+
+
+# ------------------------------------------------------------------------------
+# Loop continue and literal-iteration soundness regressions
+# ------------------------------------------------------------------------------
+
+
+def test_conditional_continue_and_break_merges_continue_type():
+    tree = _tree("""
+        def contains(items, needle, condition):
+            target = set(items)
+            for event in items:
+                if condition:
+                    target = list(items)
+                    continue
+                else:
+                    break
+            return needle in target
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "contains"))
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership and membership[-1]["cost"] == "O(n)"
+
+
+def test_dict_unpacking_empty_iterable_preserves_pre_loop_type():
+    tree = _tree("""
+        def contains(items, needle):
+            target = list(items)
+            for event in {**{}}:
+                target = set(items)
+            return needle in target
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "contains"))
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership and membership[-1]["cost"] == "O(n)"
+
+
+def test_starred_empty_list_preserves_pre_loop_type():
+    tree = _tree("""
+        def contains(items, needle):
+            target = list(items)
+            for event in [*[]]:
+                target = set(items)
+            return needle in target
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "contains"))
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership and membership[-1]["cost"] == "O(n)"
+
+
+def test_shadowed_range_parameter_preserves_pre_loop_type():
+    tree = _tree("""
+        def contains(items, needle, range):
+            target = list(items)
+            for event in range(1):
+                target = set(items)
+            return needle in target
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "contains"))
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership and membership[-1]["cost"] == "O(n)"
