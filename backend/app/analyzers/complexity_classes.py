@@ -53,9 +53,9 @@ class ComplexityClass:
         return cls("polynomial", poly_degree=degree, log_degree=0.0, variables=(var,))
 
     @classmethod
-    def exponential(cls, base: float = 2.0, poly_factor: float = 0.0) -> "ComplexityClass":
+    def exponential(cls, base: float = 2.0, poly_factor: float = 0.0, *, var: str = "n") -> "ComplexityClass":
         # Normalizes bases: e.g. base=2, poly_factor=0 -> O(2^n)
-        return cls("exponential", poly_degree=poly_factor, exp_base=base)
+        return cls("exponential", poly_degree=poly_factor, exp_base=base, variables=(var,))
 
     @classmethod
     def factorial(cls, var: str = "n") -> "ComplexityClass":

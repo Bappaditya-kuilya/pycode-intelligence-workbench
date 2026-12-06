@@ -1,7 +1,9 @@
 import ast
 from typing import Dict, Any, List, Optional, Tuple, Set
 from app.analyzers.complexity_classes import ComplexityClass
-from app.analyzers.recurrence_solver import RecurrenceRelation, RecurrenceSolver
+from app.analyzers.function_index import iter_execution_nodes
+from app.analyzers.operation_analyzer import _constant_int_value
+from app.analyzers.recurrence_solver import LoopBranching, RecurrenceRelation, RecurrenceSolver
 
 
 class RecursionCallSite:
@@ -86,6 +88,9 @@ class RecursionAnalyzer:
 
         if in_loop:
             reduction_type = "in_loop"
+            loop_branching = self._derive_loop_branching(func_node, recursive_calls, module_node)
+        else:
+            loop_branching = None
 
         # 6. Check for leaf output materialization and full output retention
         # e.g. result.append(list(current)) -> leaf output work O(n), retains all outputs
@@ -139,6 +144,7 @@ class RecursionAnalyzer:
             argument_payload_class=arg_payload,
             return_payload_class=ret_payload,
             has_cross_role_alias=has_cross_role_alias,
+            loop_branching=loop_branching,
         )
 
         return rel
@@ -196,6 +202,104 @@ class RecursionAnalyzer:
                                 bound = ast.unparse(node.iter.args[-1]) if hasattr(ast, "unparse") else "n"
                         return True, bound
         return False, None
+
+    def _derive_loop_branching(
+        self, func_node: ast.FunctionDef, recursive_calls: List[ast.Call], module_node: Optional[ast.AST]
+    ) -> LoopBranching:
+        """Prove cardinality for a single, unconditionally iterated recursive loop."""
+        if (not isinstance(func_node, ast.FunctionDef) or not isinstance(module_node, ast.Module)
+                or func_node not in module_node.body):
+            return None
+
+        loops = [
+            stmt for stmt in func_node.body
+            if isinstance(stmt, ast.For) and set(recursive_calls).issubset(iter_execution_nodes(stmt.body))
+        ]
+        if len(loops) != 1:
+            return None
+
+        loop = loops[0]
+        iterable = loop.iter
+        if not (isinstance(iterable, ast.Call) and isinstance(iterable.func, ast.Name)
+                and iterable.func.id == "range" and 1 <= len(iterable.args) <= 3 and not iterable.keywords):
+            return None
+
+        shadowed, _, _, _, _ = self._collect_shadowed_builtins_and_sys(func_node, module_node)
+        if "range" in shadowed or any(
+            isinstance(node, ast.Name) and node.id == "range" and isinstance(node.ctx, (ast.Store, ast.Del))
+            for node in iter_execution_nodes(module_node.body, scope="module")
+        ):
+            return None
+
+        args = iterable.args
+        start = 0 if len(args) == 1 else _constant_int_value(args[0])
+        stop = args[0] if len(args) == 1 else args[1]
+        step = _constant_int_value(args[2]) if len(args) == 3 else 1
+        if start is None or step is None or step == 0:
+            return None
+
+        stop_value = _constant_int_value(stop)
+        iterations = None
+        if stop_value is not None:
+            try:
+                iterations = len(range(start, stop_value, step))
+            except OverflowError:
+                return None
+            if not iterations:
+                return 0
+
+        if func_node.args.posonlyargs or not func_node.args.args:
+            return None
+        parameter = func_node.args.args[0].arg
+        for node in iter_execution_nodes(func_node.body):
+            if isinstance(node, (ast.Yield, ast.YieldFrom)):
+                return None
+            if (isinstance(node, ast.Name) and node.id in (parameter, func_node.name)
+                    and isinstance(node.ctx, (ast.Store, ast.Del))):
+                return None
+
+        straight_line = (ast.Expr, ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Pass)
+        prefix = func_node.body[:func_node.body.index(loop)]
+        base_cases = [stmt for stmt in prefix if self._is_countdown_base_case(stmt, parameter)]
+        if any(not isinstance(stmt, straight_line) and stmt not in base_cases for stmt in prefix):
+            return None
+        # These straight-line statements make each recursive call run once per iteration.
+        if any(not isinstance(stmt, straight_line) for stmt in loop.body):
+            return None
+        if any(isinstance(node, (ast.BoolOp, ast.IfExp, ast.comprehension, ast.Lambda, ast.Yield, ast.YieldFrom))
+               for node in ast.walk(loop)):
+            return None
+        for call in recursive_calls:
+            arg = call.args[0] if call.args else next((kw.value for kw in call.keywords if kw.arg == parameter), None)
+            if not (isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Sub)
+                    and isinstance(arg.left, ast.Name) and arg.left.id == parameter
+                    and _constant_int_value(arg.right) == 1):
+                return None
+
+        if iterations is not None:
+            # A constant-sized loop needs a base case before recursion starts.
+            if not base_cases:
+                return None
+            branches = iterations * len(recursive_calls)
+            # ComplexityClass stores numeric exponential bases as floats.
+            return branches if int(float(branches)) == branches else None
+
+        if (start, step, len(recursive_calls)) == (0, 1, 1) and isinstance(stop, ast.Name) and stop.id == parameter:
+            return "input_size"
+        return None
+
+    @staticmethod
+    def _is_countdown_base_case(stmt: ast.stmt, parameter: str) -> bool:
+        if (not isinstance(stmt, ast.If) or stmt.orelse or len(stmt.body) != 1
+                or not isinstance(stmt.body[0], ast.Return)):
+            return False
+        condition = stmt.test
+        return (
+            isinstance(condition, ast.Compare) and len(condition.ops) == 1
+            and isinstance(condition.ops[0], (ast.Eq, ast.Lt, ast.LtE))
+            and isinstance(condition.left, ast.Name) and condition.left.id == parameter
+            and _constant_int_value(condition.comparators[0]) is not None
+        )
 
     def _detect_memoization(
         self, func_node: ast.FunctionDef, param_names: List[str], worst_case_branches: int = 1
@@ -714,7 +818,7 @@ class RecursionAnalyzer:
         is_redirected: bool = False
         is_uncertain: bool = False
 
-        builtins_tracked = ("len", "id", "type", "print")
+        builtins_tracked = ("len", "id", "type", "print", "range")
 
         # 1. Inspect module-level imports and assignments if module AST is available
         if module_node and isinstance(module_node, ast.Module):
