@@ -353,6 +353,80 @@ def decrement(*, n):
         assert res.space_breakdown.recursion_stack == expected_stack
 
 
+def test_literal_dictionary_unpacking_keyword_only(analyzer, parser):
+    """Literal ** dictionaries map statically known keys to keyword-only parameters."""
+    halve_code = """
+def halve(*, n):
+    if n <= 1:
+        return 1
+    return halve(**{"n": n // 2})
+"""
+    decrement_code = """
+def decrement(*, n):
+    if n <= 0:
+        return 0
+    return decrement(**{"n": n - 1})
+"""
+
+    halve_tree, err = parser.parse_code(halve_code)
+    assert err is None
+    halve_result = analyzer.analyze(halve_tree)
+    assert halve_result.time_complexity == "O(log n)"
+    assert halve_result.space_breakdown.recursion_stack == "O(log n)"
+
+    decrement_tree, err = parser.parse_code(decrement_code)
+    assert err is None
+    decrement_result = analyzer.analyze(decrement_tree)
+    assert decrement_result.time_complexity == "O(n)"
+    assert decrement_result.space_breakdown.recursion_stack == "O(n)"
+
+
+def test_literal_dictionary_unpacking_positional_or_keyword(analyzer, parser):
+    """Literal ** dictionaries map named keys to positional-or-keyword parameters."""
+    code = """
+def halve(n, step=1):
+    if n <= 1:
+        return 1
+    return halve(**{"n": n // 2, "step": 1})
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    result = analyzer.analyze(tree)
+    assert result.time_complexity == "O(log n)"
+    assert result.space_breakdown.recursion_stack == "O(log n)"
+
+
+def test_literal_dictionary_unpacking_with_kwargs(analyzer, parser):
+    """Literal ** dictionaries map named keys and preserve **kwargs fallback."""
+    code = """
+def halve(*, n, **kwargs):
+    if n <= 1:
+        return 1
+    return halve(**{"n": n // 2, "unused": 1})
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    result = analyzer.analyze(tree)
+    assert result.time_complexity == "O(log n)"
+    assert result.space_breakdown.recursion_stack == "O(log n)"
+
+
+def test_dynamic_dictionary_unpacking_is_conservative(analyzer, parser):
+    """Unresolvable ** expressions do not infer a transformation from unknown keys."""
+    code = """
+def halve(*, n, **kwargs):
+    payload = {"n": n // 2}
+    if n <= 1:
+        return 1
+    return halve(**payload)
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    result = analyzer.analyze(tree)
+    assert result.time_complexity == "O(n)"
+    assert result.space_breakdown.recursion_stack == "O(n)"
+
+
 def test_positional_only_variadic_and_kwargs_arguments(analyzer, parser):
     """All Python parameter kinds participate in recursive argument mapping."""
     posonly_code = """

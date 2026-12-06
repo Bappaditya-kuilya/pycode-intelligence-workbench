@@ -1215,11 +1215,9 @@ class RecursionAnalyzer:
         mapped to *args/**kwargs.  Unpacked tuple/list literals are expanded where
         possible; dynamic **kwargs values are mapped through the **kwargs parameter.
         """
-        positional_params = (
-            list(getattr(func_node.args, "posonlyargs", []))
-            + list(func_node.args.args)
-        )
+        positional_params = list(getattr(func_node.args, "posonlyargs", [])) + list(func_node.args.args)
         positional_names = [arg.arg for arg in positional_params]
+        poskw_names = [arg.arg for arg in func_node.args.args]
         kwonly_names = [arg.arg for arg in func_node.args.kwonlyargs]
         vararg_name = func_node.args.vararg.arg if func_node.args.vararg is not None else None
         kwarg_name = func_node.args.kwarg.arg if func_node.args.kwarg is not None else None
@@ -1238,7 +1236,6 @@ class RecursionAnalyzer:
                 elif vararg_name is not None:
                     yield vararg_name, unpacked
                 continue
-
             if positional_index < len(positional_names):
                 yield positional_names[positional_index], arg
             elif vararg_name is not None:
@@ -1247,15 +1244,17 @@ class RecursionAnalyzer:
 
         for keyword in call.keywords:
             if keyword.arg is not None:
-                if keyword.arg in positional_names:
+                if keyword.arg in poskw_names:
                     yield keyword.arg, keyword.value
                 elif keyword.arg in kwonly_names:
                     yield keyword.arg, keyword.value
                 elif kwarg_name is not None:
                     yield kwarg_name, keyword.value
-            elif kwarg_name is not None:
-                if isinstance(keyword.value, ast.Dict):
-                    for value in keyword.value.values:
-                        yield kwarg_name, value
-                else:
-                    yield kwarg_name, keyword.value
+            elif isinstance(keyword.value, ast.Dict):
+                for dict_key, dict_value in zip(keyword.value.keys, keyword.value.values):
+                    if isinstance(dict_key, ast.Constant) and isinstance(dict_key.value, str):
+                        parameter_name = dict_key.value
+                        if parameter_name in poskw_names or parameter_name in kwonly_names:
+                            yield parameter_name, dict_value
+                        elif kwarg_name is not None:
+                            yield kwarg_name, dict_value
