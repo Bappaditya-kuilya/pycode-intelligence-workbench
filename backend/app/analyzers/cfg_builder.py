@@ -875,11 +875,17 @@ class CFGBuilder:
             elif isinstance(node, (ast.Yield, ast.YieldFrom)):
                 self._add_limitation("Generator yield/resume control flow is summarized")
 
-    def _active_cleanup_for_transfer(self, is_loop_transfer: bool) -> Optional[_CleanupContext]:
+    def _active_cleanup_for_transfer(
+        self,
+        is_loop_transfer: bool,
+        target_try_depth: Optional[int] = None,
+    ) -> Optional[_CleanupContext]:
         if not self.cleanup_stack:
             return None
         ctx = self.cleanup_stack[-1]
         if is_loop_transfer and len(self.loop_stack) > ctx.loop_depth:
+            return None
+        if target_try_depth is not None and ctx.try_depth < target_try_depth:
             return None
         return ctx
 
@@ -890,8 +896,9 @@ class CFGBuilder:
         target_id: str,
         label: str,
         is_loop_transfer: bool = False,
+        target_try_depth: Optional[int] = None,
     ) -> None:
-        ctx = self._active_cleanup_for_transfer(is_loop_transfer)
+        ctx = self._active_cleanup_for_transfer(is_loop_transfer, target_try_depth=target_try_depth)
         if ctx is not None:
             ctx.add_pending(curr.block_id, edge_type, target_id, label)
         else:
@@ -928,6 +935,7 @@ class CFGBuilder:
                     target_id=target_id,
                     label=label,
                     is_loop_transfer=(edge_type in ("break", "continue")),
+                    target_try_depth=len(self.try_stack) if edge_type == "except_dispatch" else None,
                 )
 
     def _handle_return(self, stmt: ast.Return, curr: BasicBlock) -> BasicBlock:
@@ -954,6 +962,7 @@ class CFGBuilder:
                         edge_type="except_dispatch",
                         target_id=h_id,
                         label="except_dispatch (candidate)",
+                        target_try_depth=len(self.try_stack),
                     )
                 else:
                     self._add_edge(curr.block_id, h_id, edge_type="except_dispatch", label="except_dispatch (candidate)")
@@ -1262,7 +1271,7 @@ class CFGBuilder:
 
         self.try_stack.append(_TryContext([h.block_id for h in handler_blocks], finally_block.block_id if stmt.finalbody else None))
         cleanup_ctx = (
-            _CleanupContext(len(self.loop_stack), len(self.try_stack), edge_type="finally_cleanup")
+            _CleanupContext(len(self.loop_stack), len(self.try_stack) - 1, edge_type="finally_cleanup")
             if stmt.finalbody
             else None
         )

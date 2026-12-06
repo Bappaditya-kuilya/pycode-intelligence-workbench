@@ -931,3 +931,104 @@ async def process_async(cm):
         cleanup_id = cleanup_blocks[0].block_id
         assert any(e.source == raise_id and e.target == cleanup_id and e.edge_type == "with_cleanup" for e in cfg.edges)
         assert any(e.source == cleanup_id and e.target == handler_id and e.edge_type == "except_dispatch" for e in cfg.edges)
+
+
+    def test_try_with_except_finally_preserves_cleanup_then_handler_then_finally_order(self):
+        code = """
+def process(cm):
+    try:
+        with cm:
+            raise ValueError()
+    except ValueError:
+        recover()
+    finally:
+        cleanup()
+"""
+        tree = ast.parse(code)
+        cfgs = CFGBuilder.build_all(tree)
+        cfg = cfgs["process@2"]
+
+        handler_id = [b for b in cfg.nodes.values() if b.block_type == "except_handler"][0].block_id
+        with_cleanup_id = [
+            b for b in cfg.nodes.values() if b.label == "With Cleanup (except_dispatch (candidate))"
+        ][0].block_id
+        normal_finally_id = [b for b in cfg.nodes.values() if b.label == "Finally"][0].block_id
+
+        # With Cleanup routes directly to except handler, NOT to Finally first
+        assert any(
+            e.source == with_cleanup_id and e.target == handler_id and e.edge_type == "except_dispatch"
+            for e in cfg.edges
+        )
+        assert not any(
+            e.source == with_cleanup_id and e.target == normal_finally_id
+            for e in cfg.edges
+        )
+        # Exception handler falls through to Finally
+        assert any(
+            e.source == handler_id and e.target == normal_finally_id and e.edge_type == "fallthrough"
+            for e in cfg.edges
+        )
+
+    def test_async_try_with_except_finally_preserves_cleanup_then_handler_then_finally_order(self):
+        code = """
+async def process_async(cm):
+    try:
+        async with cm:
+            raise ValueError()
+    except ValueError:
+        recover()
+    finally:
+        cleanup()
+"""
+        tree = ast.parse(code)
+        cfgs = CFGBuilder.build_all(tree)
+        cfg = cfgs["process_async@2"]
+
+        handler_id = [b for b in cfg.nodes.values() if b.block_type == "except_handler"][0].block_id
+        with_cleanup_id = [
+            b for b in cfg.nodes.values() if b.label == "AsyncWith Cleanup (except_dispatch (candidate))"
+        ][0].block_id
+        normal_finally_id = [b for b in cfg.nodes.values() if b.label == "Finally"][0].block_id
+
+        assert any(
+            e.source == with_cleanup_id and e.target == handler_id and e.edge_type == "except_dispatch"
+            for e in cfg.edges
+        )
+        assert not any(
+            e.source == with_cleanup_id and e.target == normal_finally_id
+            for e in cfg.edges
+        )
+        assert any(
+            e.source == handler_id and e.target == normal_finally_id and e.edge_type == "fallthrough"
+            for e in cfg.edges
+        )
+
+    def test_nested_with_catching_exception_inside_outer_with(self):
+        code = """
+def nested_caught(outer_cm, inner_cm):
+    with outer_cm:
+        try:
+            with inner_cm:
+                raise ValueError()
+        except ValueError:
+            recover()
+    return 1
+"""
+        tree = ast.parse(code)
+        cfgs = CFGBuilder.build_all(tree)
+        cfg = cfgs["nested_caught@2"]
+
+        handler_id = [b for b in cfg.nodes.values() if b.block_type == "except_handler"][0].block_id
+        inner_cleanup_id = [
+            b for b in cfg.nodes.values() if b.label == "With Cleanup (except_dispatch (candidate))"
+        ][0].block_id
+        outer_normal_cleanup_id = [
+            b for b in cfg.nodes.values() if b.label == "With Cleanup"
+        ][-1].block_id
+
+        # Inner with cleanup routes to except handler, which falls through to Try Join -> outer With Cleanup
+        assert any(
+            e.source == inner_cleanup_id and e.target == handler_id and e.edge_type == "except_dispatch"
+            for e in cfg.edges
+        )
+        assert outer_normal_cleanup_id in self._reachable_from(cfg, handler_id)
