@@ -100,12 +100,25 @@ class LoopAnalyzer:
         self._loop_counter = 0
         self._root: Optional[ast.AST] = None
         self._shadowed_names: Set[str] = set()
+        self._module_shadow_cache: Dict[int, Set[str]] = {}
+        self._scope_shadow_cache: Dict[int, Set[str]] = {}
 
     def analyze(self, tree: ast.AST, skip_nested_functions: bool = False, module_tree: Optional[ast.Module] = None) -> List[LoopInfo]:
         self.loops = []
         self._loop_counter = 0
         self._root = tree
-        self._shadowed_names = self._collect_shadowed_names(tree, module_tree)
+
+        scope_key = id(tree)
+        if scope_key in self._scope_shadow_cache:
+            self._shadowed_names = set(self._scope_shadow_cache[scope_key])
+            if module_tree is not None:
+                module_key = id(module_tree)
+                if module_key in self._module_shadow_cache:
+                    self._shadowed_names.update(self._module_shadow_cache[module_key])
+        else:
+            self._shadowed_names = self._collect_shadowed_names(tree, module_tree)
+            self._scope_shadow_cache[scope_key] = set(self._shadowed_names)
+
         self._traverse(tree, current_parent=None, current_depth=1, outer_vars=[], skip_nested_functions=skip_nested_functions)
         return self.loops
 
@@ -549,15 +562,22 @@ class LoopAnalyzer:
                         shadowed.add(alias.asname or alias.name)
 
         if module_tree is not None:
-            for node in iter_scope_nodes(module_tree.body):
-                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-                    shadowed.add(node.id)
-                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    shadowed.add(node.name)
-                elif isinstance(node, ast.Import):
-                    for alias in node.names:
-                        shadowed.add(alias.asname or alias.name.split('.')[0])
-                elif isinstance(node, ast.ImportFrom):
-                    for alias in node.names:
-                        shadowed.add(alias.asname or alias.name)
+            cache_key = id(module_tree)
+            if cache_key in self._module_shadow_cache:
+                shadowed.update(self._module_shadow_cache[cache_key])
+            else:
+                module_shadowed: Set[str] = set()
+                for node in iter_scope_nodes(module_tree.body):
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                        module_shadowed.add(node.id)
+                    elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                        module_shadowed.add(node.name)
+                    elif isinstance(node, ast.Import):
+                        for alias in node.names:
+                            module_shadowed.add(alias.asname or alias.name.split('.')[0])
+                    elif isinstance(node, ast.ImportFrom):
+                        for alias in node.names:
+                            module_shadowed.add(alias.asname or alias.name)
+                self._module_shadow_cache[cache_key] = module_shadowed
+                shadowed.update(module_shadowed)
         return shadowed

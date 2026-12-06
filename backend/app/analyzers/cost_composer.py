@@ -307,7 +307,7 @@ class CostComposer:
                             cost.cost_model_complete = False
                             cost.analysis_complete = False
                             cost.analysis_status = "PARTIAL"
-                            cost.limitations.append("Asynchronous comprehension iteration over dynamic streams cannot be bounded statically.")
+                            cost.limitations.append("Asynchronous iteration over dynamic streams cannot be bounded statically.")
                             cost.detected_patterns.append(
                                 f"Async comprehension on line {site.lineno} invokes helper '{site.callee_name}' ({c_cost.big_o})"
                             )
@@ -626,6 +626,7 @@ class CostComposer:
 
         # 2. Check local work performed across functions in the cycle
         max_local_work = ComplexityClass.constant()
+        module_tree = self.index.module_func.node if self.index.module_func is not None else None
         for fid in scc:
             finfo = self.index.functions.get(fid)
             if finfo and isinstance(finfo.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -776,14 +777,11 @@ class CostComposer:
                         elif c_cost > ComplexityClass.constant():
                             loop_depth = max(1, site.loop_depth)
                             multiplier = ComplexityClass.polynomial(float(loop_depth))
-
-                            # Handle independent input sizes e.g. caller(n, items) calling helper(items)
                             is_independent = any(ac.get("category") == "INDEPENDENT_INPUT_SIZE" for ac in site.arg_classifications)
                             if is_independent and c_cost.category == "linear":
                                 scaled_cost = ComplexityClass.multi_variable("n*m")
                             else:
                                 scaled_cost = ComplexityClass.multiply(multiplier, c_cost)
-
                             max_combined = ComplexityClass.dominant_of(max_combined, scaled_cost)
                             cost.detected_patterns.append(
                                 f"Loop on line {site.lineno} invokes helper '{site.callee_name}' ({c_cost.big_o})"

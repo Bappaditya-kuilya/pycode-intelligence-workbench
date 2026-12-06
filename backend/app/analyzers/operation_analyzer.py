@@ -453,6 +453,10 @@ def _collect_shadowed_names(scope_node: Optional[ast.AST], statements: List[ast.
 class OperationAnalyzer:
     """Analyzes built-in operations, container allocations, performance pitfalls, and Python cost model."""
 
+    def __init__(self):
+        self._module_shadow_cache: Dict[int, Set[str]] = {}
+        self._scope_shadow_cache: Dict[int, Set[str]] = {}
+
     def analyze(self, tree: ast.AST, eager_annotations: Optional[bool] = None, module_tree: Optional[ast.Module] = None) -> OperationReport:
         """Report for one lexical execution scope.
 
@@ -656,9 +660,12 @@ class OperationAnalyzer:
         module_tree: Optional[ast.Module] = None
     ):
         env: Dict[str, str] = {}
-        shadowed_names = _collect_shadowed_names(tree, statements)
-        if module_tree is not None:
-            shadowed_names.update(_collect_shadowed_names(module_tree, module_tree.body))
+        scope_key = id(tree) if tree is not None else id(statements)
+        if scope_key in self._scope_shadow_cache:
+            shadowed_names = set(self._scope_shadow_cache[scope_key])
+        else:
+            shadowed_names = _collect_shadowed_names(tree, statements)
+            self._scope_shadow_cache[scope_key] = set(shadowed_names)
 
         def inspect_node_operations(node: ast.AST, env_map: Dict[str, str]):
             # Nested def/class bodies are deferred: only their definition-time
