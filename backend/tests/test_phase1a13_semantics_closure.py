@@ -2809,3 +2809,35 @@ def fixed_dict_rows(n):
         ("1D Dict Comprehension", "O(n)"),
         ("Linear Array Allocation", "O(n)"),
     ]
+
+
+def test_recursive_conditional_suite_allocations_accounted(analyzer: ComplexityAnalyzer):
+    """Allocations created inside if/try/with suites and kept live across recursive calls
+    must be registered in per-frame heap accounting (issue #116).
+    """
+    code_if = """
+def recurse(n):
+    if n <= 0:
+        return 0
+    if n % 2 == 0:
+        buffer = [0] * n
+    return recurse(n - 1)
+"""
+    res_if = analyzer.analyze(ast.parse(code_if))
+    assert res_if.space_breakdown.peak_live_heap == "O(n²)"
+    assert res_if.space_complexity == "O(n²)"
+
+    code_try = """
+def recurse_try(n):
+    if n <= 0:
+        return 0
+    try:
+        scratch = [0] * n
+    except RuntimeError:
+        scratch = []
+    return recurse_try(n - 1)
+"""
+    res_try = analyzer.analyze(ast.parse(code_try))
+    assert res_try.space_breakdown.peak_live_heap == "O(n²)"
+    assert res_try.space_complexity == "O(n²)"
+
