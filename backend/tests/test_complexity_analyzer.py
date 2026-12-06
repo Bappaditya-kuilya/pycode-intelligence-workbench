@@ -226,6 +226,21 @@ def run(n):
     assert res.confidence == "HIGH"
 
 
+def test_zero_exponent_range_guard(analyzer, parser):
+    """range(n ** 0) -> O(1) (n^0 = 1, constant bound)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n ** 0):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(1)"
+
+
 def test_multi_variable_sum_range_guard(analyzer, parser):
     """range(n + m) -> O(n+m) (existing supported behavior)"""
     code = """

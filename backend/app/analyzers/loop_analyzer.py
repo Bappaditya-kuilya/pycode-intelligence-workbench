@@ -347,19 +347,29 @@ class LoopAnalyzer:
                             stop_arg.right, ast.Constant
                         ):
                             exp_val = stop_arg.right.value
-                            if isinstance(exp_val, (int, float)) and exp_val > 0:
+                            if isinstance(exp_val, (int, float)):
                                 base = stop_arg.left.id
-                                exp_str = (
-                                    int(exp_val) if float(exp_val).is_integer() else exp_val
-                                )
-                                return (
-                                    base,
-                                    f"O({base}^{exp_str})",
-                                    f"Range bounded by power ({base} ** {exp_val}).",
-                                    iterable_str,
-                                    False,
-                                    float(exp_val),
-                                )
+                                if exp_val == 0:
+                                    return (
+                                        "constant",
+                                        "O(1)",
+                                        f"Range bounded by power ({base} ** 0 = 1, constant bound).",
+                                        iterable_str,
+                                        False,
+                                        0.0,
+                                    )
+                                if exp_val > 0:
+                                    exp_str = (
+                                        int(exp_val) if float(exp_val).is_integer() else exp_val
+                                    )
+                                    return (
+                                        base,
+                                        f"O({base}^{exp_str})",
+                                        f"Range bounded by power ({base} ** {exp_val}).",
+                                        iterable_str,
+                                        False,
+                                        float(exp_val),
+                                    )
                         if not isinstance(stop_arg.right, ast.Constant):
                             return (
                                 "unknown",
