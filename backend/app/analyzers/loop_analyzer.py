@@ -99,11 +99,13 @@ class LoopAnalyzer:
         self.loops: List[LoopInfo] = []
         self._loop_counter = 0
         self._root: Optional[ast.AST] = None
+        self._shadowed_names: Set[str] = set()
 
-    def analyze(self, tree: ast.AST, skip_nested_functions: bool = False) -> List[LoopInfo]:
+    def analyze(self, tree: ast.AST, skip_nested_functions: bool = False, module_tree: Optional[ast.Module] = None) -> List[LoopInfo]:
         self.loops = []
         self._loop_counter = 0
         self._root = tree
+        self._shadowed_names = self._collect_shadowed_names(tree, module_tree)
         self._traverse(tree, current_parent=None, current_depth=1, outer_vars=[], skip_nested_functions=skip_nested_functions)
         return self.loops
 
@@ -267,7 +269,7 @@ class LoopAnalyzer:
             if isinstance(iter_node.func, ast.Name):
                 func_name = iter_node.func.id
 
-            if func_name == "range":
+            if func_name == "range" and func_name not in self._shadowed_names:
                 args = iter_node.args
                 if len(args) == 1:
                     stop_arg = args[0]
@@ -523,3 +525,39 @@ class LoopAnalyzer:
             names = [elt.id for elt in target.elts if isinstance(elt, ast.Name)]
             return ", ".join(names) if names else "item"
         return "item"
+
+    def _collect_shadowed_names(self, tree: ast.AST, module_tree: Optional[ast.Module]) -> Set[str]:
+        shadowed: Set[str] = set()
+
+        if isinstance(tree, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            args = tree.args
+            for arg in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
+                shadowed.add(arg.arg)
+            if args.vararg:
+                shadowed.add(args.vararg.arg)
+            if args.kwarg:
+                shadowed.add(args.kwarg.arg)
+
+            for node in iter_scope_nodes(list(tree.body) if isinstance(tree, (ast.FunctionDef, ast.AsyncFunctionDef)) else [tree.body]):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                    shadowed.add(node.id)
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        shadowed.add(alias.asname or alias.name.split('.')[0])
+                elif isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        shadowed.add(alias.asname or alias.name)
+
+        if module_tree is not None:
+            for node in iter_scope_nodes(module_tree.body):
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+                    shadowed.add(node.id)
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    shadowed.add(node.name)
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        shadowed.add(alias.asname or alias.name.split('.')[0])
+                elif isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        shadowed.add(alias.asname or alias.name)
+        return shadowed

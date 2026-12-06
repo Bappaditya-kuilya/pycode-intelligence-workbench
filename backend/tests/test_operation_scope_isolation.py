@@ -925,3 +925,28 @@ def test_shadowed_range_parameter_preserves_pre_loop_type():
     report = OperationAnalyzer().analyze(_func(tree, "contains"))
     membership = [op for op in report.operations if op["name"] == "membership"]
     assert membership and membership[-1]["cost"] == "O(n)"
+
+
+# ------------------------------------------------------------------------------
+# Module-level name resolution for literal iteration counts
+# ------------------------------------------------------------------------------
+
+
+def test_module_level_range_rebinding_is_conservative():
+    tree = _tree("""
+        def empty_range(*args):
+            return []
+
+        range = empty_range
+
+        def contains(items, needle):
+            target = list(items)
+            for event in range(1):
+                target = set(items)
+            return needle in target
+    """)
+
+    report = OperationAnalyzer().analyze_all_scopes(tree)
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership
+    assert any(op["cost"] == "O(n)" for op in membership)

@@ -453,7 +453,7 @@ def _collect_shadowed_names(scope_node: Optional[ast.AST], statements: List[ast.
 class OperationAnalyzer:
     """Analyzes built-in operations, container allocations, performance pitfalls, and Python cost model."""
 
-    def analyze(self, tree: ast.AST, eager_annotations: Optional[bool] = None) -> OperationReport:
+    def analyze(self, tree: ast.AST, eager_annotations: Optional[bool] = None, module_tree: Optional[ast.Module] = None) -> OperationReport:
         """Report for one lexical execution scope.
 
         ``tree`` is a module (its top-level code) or a function (its own
@@ -471,7 +471,7 @@ class OperationAnalyzer:
         body, kind = _scope_body(tree)
         walk = partial(iter_execution_nodes, scope=kind, eager_annotations=eager_annotations)
         self._inspect_allocations(body, report, walk)
-        self._inspect_calls_and_operations(body, report, walk, tree)
+        self._inspect_calls_and_operations(body, report, walk, tree, module_tree)
         self._record_deferred_callbacks(body, report, kind, eager_annotations)
         return report
 
@@ -541,8 +541,9 @@ class OperationAnalyzer:
         merged = OperationReport()
         rank = {"O(1)": 0, "O(n)": 1, "O(n²)": 2}
         eager = annotations_evaluated_eagerly(tree) if isinstance(tree, ast.Module) else None
+        module_tree = tree if isinstance(tree, ast.Module) else None
         for scope in scopes:
-            part = self.analyze(scope, eager_annotations=eager)
+            part = self.analyze(scope, eager_annotations=eager, module_tree=module_tree)
             merged.operations.extend(part.operations)
             merged.deferred_callbacks.extend(part.deferred_callbacks)
             merged.repeated_callbacks.extend(part.repeated_callbacks)
@@ -630,7 +631,7 @@ class OperationAnalyzer:
                         f"List multiplication '[...] * {var_operand}' allocates an array proportional to {var_operand}, requiring O(n) auxiliary space."
                     )
 
-    def _inspect_calls_and_operations(self, body: List[ast.AST], report: OperationReport, walk: Walker = iter_execution_nodes, scope_node: Optional[ast.AST] = None):
+    def _inspect_calls_and_operations(self, body: List[ast.AST], report: OperationReport, walk: Walker = iter_execution_nodes, scope_node: Optional[ast.AST] = None, module_tree: Optional[ast.Module] = None):
         # 1. Identify all nodes located inside loops of this scope
         loop_nodes: Set[int] = set()
         for node in walk(body):
@@ -643,7 +644,7 @@ class OperationAnalyzer:
                         loop_nodes.add(id(descendant))
 
         # 2. Local type inference over this scope's own statements only
-        self._analyze_scope_operations(body, loop_nodes, report, walk, scope_node)
+        self._analyze_scope_operations(body, loop_nodes, report, walk, scope_node, module_tree)
 
     def _analyze_scope_operations(
         self,
@@ -651,10 +652,13 @@ class OperationAnalyzer:
         loop_nodes: Set[int],
         report: OperationReport,
         walk: Walker = iter_execution_nodes,
-        tree: Optional[ast.AST] = None
+        tree: Optional[ast.AST] = None,
+        module_tree: Optional[ast.Module] = None
     ):
         env: Dict[str, str] = {}
         shadowed_names = _collect_shadowed_names(tree, statements)
+        if module_tree is not None:
+            shadowed_names.update(_collect_shadowed_names(module_tree, module_tree.body))
 
         def inspect_node_operations(node: ast.AST, env_map: Dict[str, str]):
             # Nested def/class bodies are deferred: only their definition-time

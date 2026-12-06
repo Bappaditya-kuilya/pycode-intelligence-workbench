@@ -198,11 +198,20 @@ class CostComposer:
 
         # 1. Extract loops specific to this function/scope
         node_to_analyze = func_info.node
-        loops = self.loop_analyzer.analyze(node_to_analyze, skip_nested_functions=True)
+        module_tree = self.index.module_func.node if self.index.module_func is not None else None
+        loops = self.loop_analyzer.analyze(
+            node_to_analyze,
+            skip_nested_functions=True,
+            module_tree=module_tree,
+        )
         cost.loops = loops
 
         # Analyze built-in operations, allocations, and loop-level patterns
-        op_report = self.operation_analyzer.analyze(func_info.node, eager_annotations=self.index.eager_annotations)
+        op_report = self.operation_analyzer.analyze(
+            func_info.node,
+            eager_annotations=self.index.eager_annotations,
+            module_tree=module_tree,
+        )
 
         # Lambdas whose body does real work but is not invoked in a recognised
         # way: their cost is unknown, so report it instead of assuming it.
@@ -612,7 +621,7 @@ class CostComposer:
         for fid in scc:
             finfo = self.index.functions.get(fid)
             if finfo and isinstance(finfo.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                loops = self.loop_analyzer.analyze(finfo.node, skip_nested_functions=True)
+                loops = self.loop_analyzer.analyze(finfo.node, skip_nested_functions=True, module_tree=module_tree)
                 for loop in loops:
                     tree_c = loop.compute_tree_complexity()
                     max_local_work = ComplexityClass.dominant_of(max_local_work, tree_c)
