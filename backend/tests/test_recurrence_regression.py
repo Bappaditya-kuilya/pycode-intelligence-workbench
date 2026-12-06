@@ -400,3 +400,63 @@ def f(n):
     res2 = analyzer.analyze(parser.parse_code(halving_call)[0])
     assert res1.time_complexity == "O(n)"
     assert res2.time_complexity == "O(log n)"
+
+
+def test_memoization_decorator_provenance_verified(analyzer, parser):
+    """Only functools.cache / functools.lru_cache with proven origin enable memoized
+    recurrence solving; local or unimported cache-named decorators must not (issue #117).
+    """
+    local_cache_code = """
+def cache(function):
+    return function
+
+@cache
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+"""
+    custom_cache_code = """
+def cache_control(ttl=60):
+    return lambda fn: fn
+
+@cache_control(ttl=60)
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+"""
+    stdlib_cache_code = """
+from functools import cache
+
+@cache
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+"""
+    stdlib_lru_code = """
+import functools
+
+@functools.lru_cache(maxsize=None)
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+"""
+    from app.analyzers.recursion_analyzer import RecursionAnalyzer
+
+    rec = RecursionAnalyzer()
+    assert analyzer.analyze(parser.parse_code(local_cache_code)[0]).time_complexity == "O(2^n)"
+    local_rel = rec.analyze(parser.parse_code(local_cache_code)[0])[0]
+    custom_rel = rec.analyze(parser.parse_code(custom_cache_code)[0])[0]
+    stdlib_rel = rec.analyze(parser.parse_code(stdlib_cache_code)[0])[0]
+    lru_rel = rec.analyze(parser.parse_code(stdlib_lru_code)[0])[0]
+
+    assert local_rel.has_memoization is False
+    assert custom_rel.has_memoization is False
+    assert stdlib_rel.has_memoization is True
+    assert lru_rel.has_memoization is True
+    assert analyzer.analyze(parser.parse_code(stdlib_cache_code)[0]).time_complexity == "O(n)"
+    assert analyzer.analyze(parser.parse_code(stdlib_lru_code)[0]).time_complexity == "O(n)"
+

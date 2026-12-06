@@ -1,7 +1,10 @@
 import ast
 from typing import Dict, Any, List, Optional, Tuple, Set
 from app.analyzers.complexity_classes import ComplexityClass
+from app.analyzers.function_index import FunctionIndex
 from app.analyzers.recurrence_solver import RecurrenceRelation, RecurrenceSolver
+
+_TRUSTED_MEMOIZATION_DECORATORS = frozenset({"functools.cache", "functools.lru_cache"})
 
 
 class RecursionCallSite:
@@ -38,11 +41,12 @@ class RecursionAnalyzer:
 
     def analyze(self, tree: ast.AST) -> List[RecurrenceRelation]:
         results: List[RecurrenceRelation] = []
+        function_index = FunctionIndex.from_ast(tree)
 
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 func_name = node.name
-                rel = self._analyze_function(node, func_name, tree)
+                rel = self._analyze_function(node, func_name, tree, function_index=function_index)
                 if rel is not None:
                     # Solve the extracted recurrence relation
                     solved_rel = RecurrenceSolver.solve(rel)
@@ -51,7 +55,11 @@ class RecursionAnalyzer:
         return results
 
     def _analyze_function(
-        self, func_node: ast.FunctionDef, func_name: str, module_node: Optional[ast.AST] = None
+        self,
+        func_node: ast.FunctionDef,
+        func_name: str,
+        module_node: Optional[ast.AST] = None,
+        function_index: Optional[FunctionIndex] = None,
     ) -> Optional[RecurrenceRelation]:
         # 1. Collect all recursive calls
         recursive_calls: List[ast.Call] = []
@@ -71,9 +79,12 @@ class RecursionAnalyzer:
         if worst_case_branches == 0:
             worst_case_branches = total_call_sites
 
-        # 3. Check for memoization (e.g. @cache, @lru_cache, or memo[key] dictionary usage)
+        if function_index is None and module_node is not None:
+            function_index = FunctionIndex.from_ast(module_node)
+
+        # 3. Check for memoization (e.g. @functools.cache, @functools.lru_cache, or memo[key] dictionary usage)
         has_memoization, state_space, is_bounded_cache = self._detect_memoization(
-            func_node, param_names, worst_case_branches
+            func_node, param_names, worst_case_branches, function_index=function_index
         )
 
         # 4. Check if any recursive call is enclosed inside a loop (e.g. for i in range(n): f(n-1))
@@ -198,38 +209,38 @@ class RecursionAnalyzer:
         return False, None
 
     def _detect_memoization(
-        self, func_node: ast.FunctionDef, param_names: List[str], worst_case_branches: int = 1
+        self,
+        func_node: ast.FunctionDef,
+        param_names: List[str],
+        worst_case_branches: int = 1,
+        function_index: Optional[FunctionIndex] = None,
     ) -> Tuple[bool, Optional[str], bool]:
-        # Check decorators: @cache, @lru_cache
+        # Check decorators: only trust @functools.cache / @functools.lru_cache with proven origin
         for dec in func_node.decorator_list:
-            dec_id = ""
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            origin = function_index.resolve_origin(target) if function_index is not None else None
+            if origin not in _TRUSTED_MEMOIZATION_DECORATORS:
+                continue
+
             maxsize_val: Optional[int] = None
-            if isinstance(dec, ast.Name):
-                dec_id = dec.id
-            elif isinstance(dec, ast.Call):
-                if isinstance(dec.func, ast.Name):
-                    dec_id = dec.func.id
-                elif isinstance(dec.func, ast.Attribute):
-                    dec_id = dec.func.attr
+            if isinstance(dec, ast.Call):
                 for kw in dec.keywords:
                     if kw.arg == "maxsize" and isinstance(kw.value, ast.Constant):
                         maxsize_val = kw.value.value
                 if dec.args and isinstance(dec.args[0], ast.Constant):
                     maxsize_val = dec.args[0].value
-            elif isinstance(dec, ast.Attribute):
-                dec_id = dec.attr
 
-            if "cache" in dec_id.lower():
+            if origin in _TRUSTED_MEMOIZATION_DECORATORS:
                 # If bounded cache with maxsize <= 1 and branching factor > 1 (e.g. fibonacci):
                 # cache thrashing prevents memoization from reducing exponential branching
-                if "lru" in dec_id.lower() and maxsize_val is not None and maxsize_val <= 1:
+                if origin == "functools.lru_cache" and maxsize_val is not None and maxsize_val <= 1:
                     if worst_case_branches > 1:
                         return False, None, True
                     return True, "Θ(n)", True
 
                 cache_params = {"memo", "cache", "dp", "visited", "seen", "table", "store"}
                 input_params = [p for p in param_names if p.lower() not in cache_params]
-                is_bounded = bool("lru" in dec_id.lower() and maxsize_val is not None)
+                is_bounded = bool(origin == "functools.lru_cache" and maxsize_val is not None)
 
                 container_payload_names = {
                     "path", "acc", "accumulator", "prefix", "suffix", "curr", "current",
