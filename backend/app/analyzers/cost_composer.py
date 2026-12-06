@@ -482,6 +482,10 @@ class CostComposer:
         # Check unknown decorators
         if func_info.has_unknown_decorator:
             cost.confidence = "MEDIUM" if cost.confidence == "HIGH" else cost.confidence
+            cost.cost_model_complete = False
+            cost.analysis_complete = False
+            if cost.analysis_status == "COMPLETE":
+                cost.analysis_status = "PARTIAL"
             cost.limitations.append(
                 f"Function '{func_info.name}' is wrapped with unknown decorator(s): {', '.join(func_info.decorators)}. "
                 "Runtime execution wrapping cannot be statically determined without decorator source."
