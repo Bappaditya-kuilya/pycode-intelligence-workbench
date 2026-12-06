@@ -229,6 +229,91 @@ def generate_permutations(n):
     assert err is None
     res = analyzer.analyze(tree)
     assert res.time_complexity == "O(n!)"
+    assert res.recurrence.is_solved
+    assert res.recurrence.expression.startswith("T(n) = n * T(n - 1) +")
+
+
+@pytest.mark.parametrize(
+    "loop, multiplier, complexity",
+    [
+        ("range(1)", 1, "n"),
+        ("range(2)", 2, "2^n"),
+        ("range(3)", 3, "3^n"),
+        ("range(5, 0, -2)", 3, "3^n"),
+        ("range(0)", 0, "1"),
+    ],
+)
+def test_recursion_inside_fixed_range(analyzer, parser, loop, multiplier, complexity):
+    tree, err = parser.parse_code(f"""
+def repeat(n):
+    if n <= 0:
+        return 0
+    for _ in {loop}:
+        repeat(n - 1)
+    return 0
+""")
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == f"O({complexity})"
+    assert res.tight_bound == f"Θ({complexity})"
+    assert res.recurrence.is_solved
+    assert res.recurrence.branching_factor == multiplier
+    if multiplier:
+        term = "T(n - 1)" if multiplier == 1 else f"{multiplier}T(n - 1)"
+        assert res.recurrence.expression == f"T(n) = {term} + Θ(1)"
+    else:
+        assert res.recurrence.expression == "T(n) = Θ(1)"
+        assert res.space_breakdown.recursion_stack == "O(1)"
+
+
+@pytest.mark.parametrize("loop", ["range(m)", "range(n - m)", "range(0, n, 2)", "items"])
+def test_recursion_inside_unresolved_loop_is_partial(analyzer, parser, loop):
+    tree, err = parser.parse_code(f"""
+def repeat(n, m, items):
+    if n <= 0:
+        return 0
+    for _ in {loop}:
+        repeat(n - 1, m, items)
+    return 0
+""")
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.analysis_status == "PARTIAL"
+    assert res.time_complexity.startswith("Unknown")
+    assert res.tight_bound == "Unknown"
+    assert not res.recurrence.is_solved
+    assert "n!" not in res.recurrence.expression
+
+
+def test_recursive_range_counts_multiple_calls_per_iteration(analyzer, parser):
+    tree, err = parser.parse_code("""
+def repeat(k):
+    if k <= 0:
+        return 0
+    for _ in range(2):
+        repeat(k - 1)
+        repeat(k - 1)
+""")
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.recurrence.branching_factor == 4
+    assert res.recurrence.expression == "T(k) = 4T(k - 1) + Θ(1)"
+    assert res.time_complexity == "O(4^k)"
+
+
+@pytest.mark.parametrize("body", ["return repeat(n - 1)", "repeat(n // 2)"])
+def test_recursive_range_with_unproven_call_paths_is_partial(analyzer, parser, body):
+    tree, err = parser.parse_code(f"""
+def repeat(n):
+    if n <= 0:
+        return 0
+    for _ in range(3):
+        {body}
+""")
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.analysis_status == "PARTIAL"
+    assert not res.recurrence.is_solved
 
 
 # ========================================================
