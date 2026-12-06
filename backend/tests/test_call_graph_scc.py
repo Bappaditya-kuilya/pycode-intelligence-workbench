@@ -7,7 +7,10 @@ deep chains and deep cycles must be handled, and SCC membership and bottom-up
 ordering must match the classic recursive formulation exactly.
 """
 
+import json
+import os
 import random
+import subprocess
 import sys
 from typing import Dict, List, Set
 
@@ -62,7 +65,7 @@ def _reference_recursive_tarjan(vertices: List[str], adj: Dict[str, Set[str]]) -
         index_counter += 1
         stack.append(v)
         on_stack.add(v)
-        for w in adj.get(v, set()):
+        for w in sorted(adj.get(v, set())):
             if w == "<module>":
                 continue
             if w not in indices:
@@ -78,6 +81,7 @@ def _reference_recursive_tarjan(vertices: List[str], adj: Dict[str, Set[str]]) -
                 scc.append(w)
                 if w == v:
                     break
+            scc.sort()
             result.append(scc)
 
     for v in vertices:
@@ -201,3 +205,49 @@ def test_scc_order_is_deterministic_for_identical_input(parser):
     first = _build_call_graph(parser, source)
     second = _build_call_graph(parser, source)
     assert [_names(first, s) for s in first.sccs] == [_names(second, s) for s in second.sccs]
+
+
+def test_scc_and_complexity_deterministic_across_hash_seeds():
+    """Issue #128: SCC order and downstream analysis must not depend on PYTHONHASHSEED."""
+    source = (
+        "def alpha():\n    return beta() + gamma()\n"
+        "def beta():\n    return alpha() + delta()\n"
+        "def gamma():\n    return alpha()\n"
+        "def delta():\n    return epsilon()\n"
+        "def epsilon():\n    return delta()\n"
+        "def zeta():\n    return beta()\n"
+    )
+    script = (
+        "import json, sys\n"
+        "from app.analyzers.ast_parser import SafeASTParser\n"
+        "from app.analyzers.call_graph import CallGraph\n"
+        "from app.analyzers.complexity_analyzer import ComplexityAnalyzer\n"
+        "from app.analyzers.function_index import FunctionIndex\n"
+        "source = sys.stdin.read()\n"
+        "parser = SafeASTParser()\n"
+        "tree, err = parser.parse_code(source)\n"
+        "assert err is None\n"
+        "cg = CallGraph(FunctionIndex.from_ast(tree))\n"
+        "res = ComplexityAnalyzer().analyze(tree)\n"
+        "print(json.dumps({\n"
+        "    'sccs': cg.sccs,\n"
+        "    'components': [(rc.functions, rc.is_mutual, rc.explanation) for rc in cg.recursion_components],\n"
+        "    'target': res.analysis_target,\n"
+        "    'complexity': res.time_complexity,\n"
+        "}))\n"
+    )
+    outputs = []
+    for seed in ("1", "42", "999"):
+        env = os.environ.copy()
+        env["PYTHONHASHSEED"] = seed
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            input=source,
+            text=True,
+            capture_output=True,
+            env=env,
+            check=True,
+        )
+        outputs.append(json.loads(proc.stdout))
+
+    assert outputs[0] == outputs[1] == outputs[2]
