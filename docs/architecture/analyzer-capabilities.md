@@ -232,9 +232,12 @@ Recursive call structures are discovered by `RecursionAnalyzer` (`backend/app/an
 | **Divide-and-Conquer (Binary Search)** | $T(n) = T(n / 2) + O(1)$ | $O(\log n)$ | $O(\log n)$ (Stack) | `test_half_size_logarithmic` |
 | **Divide-and-Conquer (Merge Sort)** | $T(n) = 2 T(n / 2) + O(n)$ | $O(n \log n)$ | $O(n)$ (Stack + Slices) | `test_merge_sort_recurrence` |
 | **Divide-and-Conquer (4-way split)** | $T(n) = 4 T(n / 2) + O(n)$ | $O(n^2)$ | $O(\log n)$ (Stack) | `test_divide_conquer_4_parts_quadratic` |
-| **Recursion Inside Loop** | $T(n) = n \cdot T(n - 1) + O(1)$ | $O(n!)$ | $O(n)$ (Stack) | `test_recursion_inside_loop_factorial` |
+| **Recursion Inside a Fixed Range** | $T(n) = k \cdot T(n - 1) + O(1)$ | $O(n)$ for one call per frame, $O(k^n)$ for $k > 1$ | $O(n)$ (Stack) | `test_recursion_inside_fixed_range` |
+| **Recursion Inside an Input-Sized Range** | $T(n) = n \cdot T(n - 1) + O(n)$ | $O(n!)$ | $O(n)$ (Stack) | `test_recursion_inside_loop_factorial` |
 | **Memoized Recursion** | State-space $n$, $O(1)$ transitions | $O(n)$ | $O(n)$ (Cache + Stack) | `test_memoized_fibonacci_linear` |
 | **Unsupported Recurrence** | Non-standard / unmodeled equations | `Unsupported` | $O(1)$ fallback | `test_unresolved_external_call` |
+
+The loop recurrence solver uses a proven iteration count for a single `range` loop with straight-line recursive calls that decrement the first parameter by one. A nonempty fixed-size loop requires a terminating base case. An empty range leaves only local work. The analyzer reports a partial result for loop bounds or recursive call paths it cannot prove, including independent bounds such as `range(m)` when recursion decrements `n`.
 
 ---
 
