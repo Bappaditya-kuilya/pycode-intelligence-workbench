@@ -632,7 +632,7 @@ class CallGraph:
         queue = deque([root_id])
         while queue:
             curr = queue.popleft()
-            for callee in sorted(self.adj_list.get(curr, set())):
+            for callee in self.adj_list.get(curr, set()):
                 if callee not in visited:
                     visited.add(callee)
                     queue.append(callee)
