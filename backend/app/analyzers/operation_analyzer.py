@@ -667,6 +667,12 @@ class OperationAnalyzer:
             shadowed_names = _collect_shadowed_names(tree, statements)
             self._scope_shadow_cache[scope_key] = set(shadowed_names)
 
+        if module_tree is not None:
+            module_key = id(module_tree)
+            if module_key not in self._module_shadow_cache:
+                self._module_shadow_cache[module_key] = _collect_shadowed_names(module_tree, module_tree.body)
+            shadowed_names.update(self._module_shadow_cache[module_key])
+
         def inspect_node_operations(node: ast.AST, env_map: Dict[str, str]):
             # Nested def/class bodies are deferred: only their definition-time
             # expressions (decorators, defaults, bases) run in this scope.

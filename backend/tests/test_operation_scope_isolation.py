@@ -928,11 +928,11 @@ def test_shadowed_range_parameter_preserves_pre_loop_type():
 
 
 # ------------------------------------------------------------------------------
-# Module-level name resolution for literal iteration counts
+# Module-level range rebinding: post-loop type inference
 # ------------------------------------------------------------------------------
 
 
-def test_module_level_range_rebinding_is_conservative():
+def test_module_range_rebinding_preserves_post_loop_list_membership():
     tree = _tree("""
         def empty_range(*args):
             return []
@@ -941,12 +941,16 @@ def test_module_level_range_rebinding_is_conservative():
 
         def contains(items, needle):
             target = list(items)
-            for event in range(1):
+            for _ in range(1):
                 target = set(items)
             return needle in target
     """)
 
-    report = OperationAnalyzer().analyze_all_scopes(tree)
+    contains = _func(tree, "contains")
+    report = OperationAnalyzer().analyze(contains, eager_annotations=True, module_tree=tree)
     membership = [op for op in report.operations if op["name"] == "membership"]
     assert membership
-    assert any(op["cost"] == "O(n)" for op in membership)
+    assert membership[-1]["cost"] == "O(n)"
+
+    result, fa = _analyses(ast.unparse(tree))
+    assert fa["contains"]["time_complexity"] in ("O(n)", "O(n*m)", "Unknown (contains unresolved operations)")
