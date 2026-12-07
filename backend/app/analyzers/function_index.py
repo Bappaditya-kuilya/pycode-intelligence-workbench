@@ -457,7 +457,13 @@ class FunctionInfo:
         # True when the definition sits inside an if/loop/with/try/match suite,
         # so whether (and which) binding exists depends on control flow.
         self.is_conditional = is_conditional
+        # Names lexically local to this scope (``global``/``nonlocal`` names
+        # are not local: those declarations select a different namespace).
         self.local_variables: Set[str] = set()
+        # Names that provably do not denote the module-level function of the
+        # same name here, so a call through them cannot be resolved to it.
+        # A superset of the local names: it also covers ``nonlocal`` names and
+        # globals this scope rebinds (see _record_scope_bindings).
         self.shadowed_names: Set[str] = set()
         self.is_recursive: bool = False
         self.call_sites: List[Any] = []
@@ -963,7 +969,13 @@ class FunctionIndex:
         statements: List[ast.stmt],
         known_function_names: Set[str],
     ):
-        """Records the names ``statements`` bind in ``func_info``'s own scope.
+        """Fills ``func_info``'s ``local_variables`` and ``shadowed_names``.
+
+        The two sets answer different questions. ``local_variables`` is the
+        lexical one: which names this scope owns. ``shadowed_names`` is the
+        resolution one: which names provably do not denote the module-level
+        function of the same name, so ``resolve_call`` must not link an edge
+        to it. A rebound global belongs to the second set only.
 
         A name is local to the *whole* scope as soon as one binding construct
         anywhere in it targets that name, even when the binding statement comes
@@ -998,17 +1010,26 @@ class FunctionIndex:
             # ``global`` declaration does not change where a name is bound.
             declared_global = set()
 
-        # ``global x`` makes every binding of x in this scope write the module
-        # global, so x is neither a local nor a shadow of a module function.
+        # Lexical classification: ``global x`` and ``nonlocal x`` bind x in
+        # another namespace, so x is not a local of this scope.
         local_bindings = bound - declared_global - declared_nonlocal
         func_info.local_variables.update(local_bindings)
-        # ``nonlocal x`` binds an enclosing function's variable: x is not a
-        # local of this scope either, but it provably does not name a
-        # module-level function, so a call through it stays unresolved.
-        func_info.shadowed_names.update(
-            (local_bindings | (declared_nonlocal - declared_global))
-            & known_function_names
+
+        # Resolution is blocked by more than lexical locals:
+        # - ``nonlocal x`` points x at an enclosing function's variable;
+        # - ``global x`` *plus* a binding of x here rebinds the module global
+        #   itself. The declaration only chooses the namespace, it does not
+        #   keep the original function bound, so after ``global f; f = cb`` (or
+        #   ``with ... as f``, ``del f``, ``import ... as f``) the name no
+        #   longer denotes the indexed function and the call target is unknown.
+        # A ``global x`` that never binds x is left resolvable: the module
+        # function is still what the name denotes.
+        unresolvable = (
+            local_bindings
+            | (declared_nonlocal - declared_global)
+            | (bound & declared_global)
         )
+        func_info.shadowed_names.update(unresolvable & known_function_names)
 
     def _extract_assignment_targets(self, node: ast.AST) -> List[str]:
         """Names ``node`` binds in the scope containing it (see ``bound_names``)."""

@@ -487,16 +487,152 @@ def test_nonlocal_name_does_not_resolve_to_the_module_function():
     ]
 
 
-def test_global_declared_assignment_is_not_a_local_binding():
-    """``global x`` writes the module global, so x is not a local of the scope."""
+# ------------------------------------------------------------------------------
+# `global`: declaration selects the namespace, rebinding replaces the value
+# ------------------------------------------------------------------------------
+
+# Each body declares ``global transform`` and then rebinds (or unbinds) it
+# before calling the name, so the module-level function is no longer what the
+# name denotes at the call site.
+GLOBAL_REBINDING_CASES = [
+    ("assignment", "def run(callback, values):", """
+        global transform
+        transform = callback
+        return transform(values)
+    """),
+    ("context_manager_target", "def run(factory, values):", """
+        global transform
+        with factory as transform:
+            return transform(values)
+    """),
+    ("async_context_manager_target", "async def run(factory, values):", """
+        global transform
+        async with factory as transform:
+            return transform(values)
+    """),
+    ("import_alias", "def run(values):", """
+        global transform
+        import json as transform
+        return transform(values)
+    """),
+    ("deletion", "def run(values):", """
+        global transform
+        del transform
+        return transform(values)
+    """),
+    ("conditional_rebinding", "def run(callback, values, flag):", """
+        global transform
+        if flag:
+            transform = callback
+        return transform(values)
+    """),
+    ("rebinding_after_the_call", "def run(callback, values):", """
+        global transform
+        result = transform(values)
+        transform = callback
+        return result
+    """),
+    ("walrus_rebinding", "def run(factory, values):", """
+        global transform
+        if (transform := factory(values)) is not None:
+            return transform(values)
+        return 0
+    """),
+]
+
+
+@pytest.mark.parametrize(
+    "header,body",
+    [case[1:] for case in GLOBAL_REBINDING_CASES],
+    ids=[case[0] for case in GLOBAL_REBINDING_CASES],
+)
+def test_rebound_global_does_not_resolve_to_the_module_function(header, body):
+    """A rebound global is not a local, but it no longer names the function.
+
+    ``global x`` only chooses which namespace the binding writes to. Once the
+    scope binds x, the module-level function is no longer the value reached by
+    that name, so the call target is unknown and must stay unresolved rather
+    than producing an edge to the original function.
+    """
+    index, graph = _build(_module_source(header, body))
+    run = _by_qualname(index, "run")
+    transform = _by_qualname(index, "transform")
+
+    # Lexical classification is unchanged: a global is never a local.
+    assert "transform" not in run.local_variables
+    # Resolution is blocked all the same.
+    assert "transform" in run.shadowed_names
+
+    sites = _sites(run, "transform")
+    assert sites, "expected the call through the rebound global to be recorded"
+    for site in sites:
+        assert site.is_resolved is False
+        assert site.callee_id is None
+        assert site.unresolved_reason == "shadowed_name:transform"
+
+    assert transform.func_id not in graph.adj_list[run.func_id]
+    assert run.func_id not in graph.reverse_adj_list[transform.func_id]
+    assert all(site.callee_id != transform.func_id for site in graph.call_sites)
+
+
+def test_global_declaration_without_rebinding_still_resolves():
+    """Declaring a global without binding it leaves the function reachable."""
     index, graph = _build("""
         def transform(values):
             return len(values)
 
-        def run(factory, values):
+        COUNTER = 0
+
+        def run(values):
+            global COUNTER
+            COUNTER = COUNTER + 1
+            return transform(values)
+    """)
+    run = _by_qualname(index, "run")
+    transform = _by_qualname(index, "transform")
+
+    # COUNTER is rebound, but it is not a function name and `transform` is
+    # neither declared global nor bound here.
+    assert "COUNTER" not in run.local_variables
+    assert "transform" not in run.shadowed_names
+    assert transform.func_id in graph.adj_list[run.func_id]
+    assert [s.is_resolved for s in _sites(run, "transform")] == [True]
+
+
+def test_rebinding_own_name_through_global_is_not_recursion():
+    """A function that rebinds its own global name does not call itself."""
+    index, graph = _build("""
+        def countdown(n, callback):
+            global countdown
+            countdown = callback
+            return countdown(n - 1)
+    """)
+    countdown = _by_qualname(index, "countdown")
+
+    assert "countdown" not in countdown.local_variables
+    assert "countdown" in countdown.shadowed_names
+    assert countdown.is_recursive is False
+    assert countdown.func_id not in graph.adj_list[countdown.func_id]
+    assert graph.recursion_components == []
+    assert [s.unresolved_reason for s in _sites(countdown, "countdown")] == [
+        "shadowed_name:countdown"
+    ]
+
+
+def test_comprehension_target_does_not_rebind_a_declared_global():
+    """A comprehension's iteration variable has its own scope.
+
+    An enclosing ``global`` declaration does not reach into it, so the module
+    function is still what the name denotes after the comprehension.
+    """
+    index, graph = _build("""
+        def transform(values):
+            return len(values)
+
+        def run(values):
             global transform
-            with factory as transform:
-                return transform(values)
+            data = [transform for transform in values]
+            return transform(values)
     """)
     run = _by_qualname(index, "run")
     transform = _by_qualname(index, "transform")
@@ -504,6 +640,56 @@ def test_global_declared_assignment_is_not_a_local_binding():
     assert "transform" not in run.local_variables
     assert "transform" not in run.shadowed_names
     assert transform.func_id in graph.adj_list[run.func_id]
+
+
+def test_assignment_expression_in_a_comprehension_honours_a_global_declaration():
+    """A walrus in a comprehension binds in the containing scope (PEP 572).
+
+    With ``global transform`` in force that containing binding is the module
+    global, so the original function is replaced and the call is unresolved.
+    """
+    index, graph = _build("""
+        def transform(values):
+            return len(values)
+
+        def run(values):
+            global transform
+            data = [(transform := v) for v in values]
+            return transform(values)
+    """)
+    run = _by_qualname(index, "run")
+    transform = _by_qualname(index, "transform")
+
+    # Not a local -- the walrus wrote the module global, not a local slot.
+    assert "transform" not in run.local_variables
+    assert "transform" in run.shadowed_names
+    assert transform.func_id not in graph.adj_list[run.func_id]
+    assert [s.unresolved_reason for s in _sites(run, "transform")] == [
+        "shadowed_name:transform"
+    ]
+
+
+def test_global_rebinding_in_one_scope_does_not_affect_another():
+    """The rebinding judgement is per scope, not global to the module."""
+    index, graph = _build("""
+        def transform(values):
+            return len(values)
+
+        def rebinds(callback):
+            global transform
+            transform = callback
+
+        def uses(values):
+            return transform(values)
+    """)
+    rebinds = _by_qualname(index, "rebinds")
+    uses = _by_qualname(index, "uses")
+    transform = _by_qualname(index, "transform")
+
+    assert "transform" in rebinds.shadowed_names
+    assert "transform" not in uses.shadowed_names
+    assert transform.func_id in graph.adj_list[uses.func_id]
+    assert transform.func_id not in graph.adj_list[rebinds.func_id]
 
 
 def test_nested_function_and_recursive_calls_still_resolve():
