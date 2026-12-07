@@ -156,6 +156,11 @@ def _is_constant_int(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool)
 
 
+def _is_nonempty_list_literal(node: ast.AST) -> bool:
+    """Return True when ``node`` is a list literal with at least one element."""
+    return isinstance(node, ast.List) and len(node.elts) > 0
+
+
 def _is_nonempty_collection_operand(node: ast.AST) -> bool:
     """Return True when ``node`` is a non-empty collection usable as a
     multiplication operand.
@@ -466,10 +471,12 @@ class OperationAnalyzer:
                 is_list_mult = False
                 var_operand = "n"
 
-                if isinstance(node.left, ast.List) and isinstance(node.right, (ast.Name, ast.Call)):
+                # Only a non-empty literal grows with the multiplier: [] * n is
+                # always [], while [[]] * n holds n references to one shared list.
+                if _is_nonempty_list_literal(node.left) and isinstance(node.right, (ast.Name, ast.Call)):
                     is_list_mult = True
                     var_operand = ast.unparse(node.right) if hasattr(ast, "unparse") else "n"
-                elif isinstance(node.right, ast.List) and isinstance(node.left, (ast.Name, ast.Call)):
+                elif _is_nonempty_list_literal(node.right) and isinstance(node.left, (ast.Name, ast.Call)):
                     is_list_mult = True
                     var_operand = ast.unparse(node.left) if hasattr(ast, "unparse") else "n"
 
