@@ -5,6 +5,8 @@ from typing import Dict, Any, Iterator, List, Optional, Set, Tuple
 
 # ``except*`` (ast.TryStar) only exists on Python 3.11+.
 _TRY_NODES: Tuple[type, ...] = (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
+# ``type X = ...`` (ast.TypeAlias, PEP 695) only exists on Python 3.12+.
+_TYPE_ALIAS_NODES: Tuple[type, ...] = (ast.TypeAlias,) if hasattr(ast, "TypeAlias") else ()
 
 
 def iter_compound_suites(stmt: ast.stmt) -> Iterator[List[ast.stmt]]:
@@ -207,6 +209,133 @@ def iter_execution_nodes(
             if isinstance(node, ast.Call):
                 immediate.update(id(lam) for lam in _immediately_invoked_lambdas(node))
             queue.extend((child, kind) for child in ast.iter_child_nodes(node))
+
+
+def iter_binding_nodes(
+    statements: List[ast.stmt], *, eager_annotations: bool = True
+) -> Iterator[ast.AST]:
+    """Walks ``statements`` yielding every node that can bind a name in this scope.
+
+    Like ``iter_scope_nodes`` the walk stays inside a single lexical scope, but
+    the parts of a nested ``def``/``class``/``lambda`` that are evaluated where
+    the definition is written are still walked - decorators, default values
+    and, when annotations are eager (PEP 563/649), parameter and return
+    annotations - because an assignment expression there binds in *this* scope.
+    The nested body is skipped: it owns its own scope.
+
+    Comprehensions need no special case. Their iteration targets belong to the
+    comprehension's own scope and are not binding statements, so ``bound_names``
+    never extracts them, while an assignment expression inside a comprehension
+    binds in the containing scope (PEP 572) and is reached by the plain descent.
+    """
+    stack: List[ast.AST] = list(reversed(statements))
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            children: List[ast.AST] = list(node.decorator_list) + list(node.args.defaults)
+            children += [d for d in node.args.kw_defaults if d is not None]
+            if eager_annotations:
+                children += _function_annotations(node)
+        elif isinstance(node, ast.ClassDef):
+            children = list(node.decorator_list) + list(node.bases)
+            children += [kw.value for kw in node.keywords]
+        elif isinstance(node, ast.Lambda):
+            # Only the defaults run where the lambda is written; the body, and
+            # any binding it contains, belongs to the lambda's own scope.
+            children = list(node.args.defaults)
+            children += [d for d in node.args.kw_defaults if d is not None]
+        else:
+            children = list(ast.iter_child_nodes(node))
+        stack.extend(reversed(children))
+
+
+def _iter_target_names(target: ast.AST) -> Iterator[str]:
+    """Names bound by an assignment-style target expression.
+
+    ``Tuple``/``List`` targets destructure recursively, nested as deeply as
+    written, and a ``*rest`` target binds the starred name. ``obj.attr`` and
+    ``obj[key]`` targets mutate an object that already exists instead of
+    binding a name in this scope, so they bind nothing.
+    """
+    if isinstance(target, ast.Name):
+        yield target.id
+    elif isinstance(target, ast.Starred):
+        yield from _iter_target_names(target.value)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for element in target.elts:
+            yield from _iter_target_names(element)
+
+
+def _iter_alias_names(node: ast.AST, alias: ast.alias) -> Iterator[str]:
+    """The name an ``import`` alias binds in the importing scope.
+
+    ``import a.b.c`` binds only the top-level package name ``a``, because the
+    dotted path is reached through attributes of that one name. ``import
+    a.b as x`` and every ``from`` form bind the alias, or the imported name
+    when no alias is given. ``from m import *`` binds names that are known
+    only at run time, so it binds nothing statically.
+    """
+    if alias.asname:
+        yield alias.asname
+    elif alias.name == "*":
+        return
+    elif isinstance(node, ast.ImportFrom):
+        yield alias.name
+    else:
+        yield alias.name.split(".", 1)[0]
+
+
+def bound_names(node: ast.AST) -> List[str]:
+    """Names that ``node`` binds in the scope containing it.
+
+    Covers the binding constructs of the language reference: assignment
+    (plain, annotated, augmented and destructuring), ``for``/``async for``
+    targets, ``with``/``async with`` targets, ``except``/``except*`` handler
+    names, assignment expressions, ``match`` captures (``case name``,
+    ``*rest`` and ``**rest``), ``import`` aliases, and ``del``, which also
+    classifies a name as local to its scope.
+
+    ``def``/``class`` names are deliberately excluded. FunctionIndex already
+    tracks those as callables, and recording them as shadowing bindings would
+    hide legitimate nested-function and recursive call resolution.
+
+    The result describes function-scope semantics. One construct is scope
+    dependent: an annotation with no value (``x: int``) makes x local inside a
+    function (PEP 526) but binds nothing at module or class scope, where it
+    only records an entry in ``__annotations__``; callers at those scopes
+    filter it out.
+    """
+    if isinstance(node, (ast.Assign, ast.Delete)):
+        return [name for target in node.targets for name in _iter_target_names(target)]
+    if isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+        return list(_iter_target_names(node.target))
+    if isinstance(node, (ast.For, ast.AsyncFor)):
+        return list(_iter_target_names(node.target))
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        return [
+            name
+            for item in node.items
+            if item.optional_vars is not None
+            for name in _iter_target_names(item.optional_vars)
+        ]
+    if isinstance(node, ast.ExceptHandler):
+        # ``except E as name`` unbinds the name when the handler ends, but the
+        # name stays a local of the enclosing scope for the whole scope.
+        return [node.name] if node.name else []
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        return [name for alias in node.names for name in _iter_alias_names(node, alias)]
+    if isinstance(node, (ast.MatchAs, ast.MatchStar)):
+        # The ``_`` wildcard is a MatchAs with no name and captures nothing.
+        return [node.name] if node.name else []
+    if isinstance(node, ast.MatchMapping):
+        return [node.rest] if node.rest else []
+    if _TYPE_ALIAS_NODES and isinstance(node, _TYPE_ALIAS_NODES):
+        # ``type X = ...`` binds X where it is written; its value and type
+        # parameters live in their own lazily evaluated scopes, and an
+        # assignment expression is a syntax error inside them.
+        return list(_iter_target_names(node.name))
+    return []
 
 
 def _extract_parameters(args: ast.arguments) -> Dict[str, Any]:
@@ -805,17 +934,15 @@ class FunctionIndex:
                     )
 
     def _detect_locals_and_shadowing(self):
-        """Walks each function body to discover local variable assignments and detect name shadowing."""
+        """Walks each scope to discover its local bindings and detect name shadowing."""
         known_function_names = set(self.name_to_funcs.keys())
 
         for func_info in self.functions.values():
             if func_info.func_id == "<module>":
-                # For module level, assignments create module-level variables
-                for stmt in self.module_statements:
-                    for target in self._extract_assignment_targets(stmt):
-                        func_info.local_variables.add(target)
-                        if target in known_function_names:
-                            func_info.shadowed_names.add(target)
+                # Module-level bindings are the module's global names.
+                self._record_scope_bindings(
+                    func_info, self.module_statements, known_function_names
+                )
                 continue
 
             node = func_info.node
@@ -828,35 +955,64 @@ class FunctionIndex:
                 if p in known_function_names:
                     func_info.shadowed_names.add(p)
 
-            # Discover assigned variables within function body (not in nested
-            # defs, classes or lambdas, including those inside compound suites)
-            for child in iter_scope_nodes(node.body):
-                if isinstance(child, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
-                    for target in self._extract_assignment_targets(child):
-                        func_info.local_variables.add(target)
-                        if target in known_function_names:
-                            func_info.shadowed_names.add(target)
+            self._record_scope_bindings(func_info, node.body, known_function_names)
+
+    def _record_scope_bindings(
+        self,
+        func_info: FunctionInfo,
+        statements: List[ast.stmt],
+        known_function_names: Set[str],
+    ):
+        """Records the names ``statements`` bind in ``func_info``'s own scope.
+
+        A name is local to the *whole* scope as soon as one binding construct
+        anywhere in it targets that name, even when the binding statement comes
+        after the use, so the suites of compound statements are all included
+        while nested scopes are excluded (see ``iter_binding_nodes``).
+        """
+        at_module_scope = func_info.func_id == "<module>"
+        declared_global: Set[str] = set()
+        declared_nonlocal: Set[str] = set()
+        bound: Set[str] = set()
+        for child in iter_binding_nodes(
+            statements, eager_annotations=self.eager_annotations
+        ):
+            if isinstance(child, ast.Global):
+                declared_global.update(child.names)
+            elif isinstance(child, ast.Nonlocal):
+                declared_nonlocal.update(child.names)
+            elif (
+                at_module_scope
+                and isinstance(child, ast.AnnAssign)
+                and child.value is None
+            ):
+                # ``x: int`` with no value makes x local inside a function
+                # (PEP 526), but at module scope it only records an entry in
+                # __annotations__ and leaves any existing binding in place.
+                continue
+            else:
+                bound.update(self._extract_assignment_targets(child))
+
+        if at_module_scope:
+            # At module scope the global namespace is the local namespace, so a
+            # ``global`` declaration does not change where a name is bound.
+            declared_global = set()
+
+        # ``global x`` makes every binding of x in this scope write the module
+        # global, so x is neither a local nor a shadow of a module function.
+        local_bindings = bound - declared_global - declared_nonlocal
+        func_info.local_variables.update(local_bindings)
+        # ``nonlocal x`` binds an enclosing function's variable: x is not a
+        # local of this scope either, but it provably does not name a
+        # module-level function, so a call through it stays unresolved.
+        func_info.shadowed_names.update(
+            (local_bindings | (declared_nonlocal - declared_global))
+            & known_function_names
+        )
 
     def _extract_assignment_targets(self, node: ast.AST) -> List[str]:
-        targets: List[str] = []
-        if isinstance(node, ast.Assign):
-            for t in node.targets:
-                if isinstance(t, ast.Name):
-                    targets.append(t.id)
-        elif isinstance(node, ast.AnnAssign):
-            if isinstance(node.target, ast.Name):
-                targets.append(node.target.id)
-        elif isinstance(node, ast.AugAssign):
-            if isinstance(node.target, ast.Name):
-                targets.append(node.target.id)
-        elif isinstance(node, (ast.For, ast.AsyncFor)):
-            if isinstance(node.target, ast.Name):
-                targets.append(node.target.id)
-            elif isinstance(node.target, ast.Tuple):
-                for elt in node.target.elts:
-                    if isinstance(elt, ast.Name):
-                        targets.append(elt.id)
-        return targets
+        """Names ``node`` binds in the scope containing it (see ``bound_names``)."""
+        return bound_names(node)
 
     def resolve_call(
         self, caller_id: str, call_node: ast.Call
