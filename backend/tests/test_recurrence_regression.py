@@ -229,6 +229,91 @@ def generate_permutations(n):
     assert err is None
     res = analyzer.analyze(tree)
     assert res.time_complexity == "O(n!)"
+    assert res.recurrence.is_solved
+    assert res.recurrence.expression.startswith("T(n) = n * T(n - 1) +")
+
+
+@pytest.mark.parametrize(
+    "loop, multiplier, complexity",
+    [
+        ("range(1)", 1, "n"),
+        ("range(2)", 2, "2^n"),
+        ("range(3)", 3, "3^n"),
+        ("range(5, 0, -2)", 3, "3^n"),
+        ("range(0)", 0, "1"),
+    ],
+)
+def test_recursion_inside_fixed_range(analyzer, parser, loop, multiplier, complexity):
+    tree, err = parser.parse_code(f"""
+def repeat(n):
+    if n <= 0:
+        return 0
+    for _ in {loop}:
+        repeat(n - 1)
+    return 0
+""")
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == f"O({complexity})"
+    assert res.tight_bound == f"Θ({complexity})"
+    assert res.recurrence.is_solved
+    assert res.recurrence.branching_factor == multiplier
+    if multiplier:
+        term = "T(n - 1)" if multiplier == 1 else f"{multiplier}T(n - 1)"
+        assert res.recurrence.expression == f"T(n) = {term} + Θ(1)"
+    else:
+        assert res.recurrence.expression == "T(n) = Θ(1)"
+        assert res.space_breakdown.recursion_stack == "O(1)"
+
+
+@pytest.mark.parametrize("loop", ["range(m)", "range(n - m)", "range(0, n, 2)", "items"])
+def test_recursion_inside_unresolved_loop_is_partial(analyzer, parser, loop):
+    tree, err = parser.parse_code(f"""
+def repeat(n, m, items):
+    if n <= 0:
+        return 0
+    for _ in {loop}:
+        repeat(n - 1, m, items)
+    return 0
+""")
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.analysis_status == "PARTIAL"
+    assert res.time_complexity.startswith("Unknown")
+    assert res.tight_bound == "Unknown"
+    assert not res.recurrence.is_solved
+    assert "n!" not in res.recurrence.expression
+
+
+def test_recursive_range_counts_multiple_calls_per_iteration(analyzer, parser):
+    tree, err = parser.parse_code("""
+def repeat(k):
+    if k <= 0:
+        return 0
+    for _ in range(2):
+        repeat(k - 1)
+        repeat(k - 1)
+""")
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.recurrence.branching_factor == 4
+    assert res.recurrence.expression == "T(k) = 4T(k - 1) + Θ(1)"
+    assert res.time_complexity == "O(4^k)"
+
+
+@pytest.mark.parametrize("body", ["return repeat(n - 1)", "repeat(n // 2)"])
+def test_recursive_range_with_unproven_call_paths_is_partial(analyzer, parser, body):
+    tree, err = parser.parse_code(f"""
+def repeat(n):
+    if n <= 0:
+        return 0
+    for _ in range(3):
+        {body}
+""")
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.analysis_status == "PARTIAL"
+    assert not res.recurrence.is_solved
 
 
 # ========================================================
@@ -400,3 +485,117 @@ def f(n):
     res2 = analyzer.analyze(parser.parse_code(halving_call)[0])
     assert res1.time_complexity == "O(n)"
     assert res2.time_complexity == "O(log n)"
+
+
+def test_memoization_decorator_provenance_verified(analyzer, parser):
+    """Only functools.cache / functools.lru_cache with proven origin enable memoized
+    recurrence solving; local or unimported cache-named decorators must not (issue #117).
+    """
+    local_cache_code = """
+def cache(function):
+    return function
+
+@cache
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+"""
+    custom_cache_code = """
+def cache_control(ttl=60):
+    return lambda fn: fn
+
+@cache_control(ttl=60)
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+"""
+    stdlib_cache_code = """
+from functools import cache
+
+@cache
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+"""
+    stdlib_lru_code = """
+import functools
+
+@functools.lru_cache(maxsize=None)
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+"""
+    from app.analyzers.recursion_analyzer import RecursionAnalyzer
+
+    rec = RecursionAnalyzer()
+    assert analyzer.analyze(parser.parse_code(local_cache_code)[0]).time_complexity == "O(2^n)"
+    local_rel = rec.analyze(parser.parse_code(local_cache_code)[0])[0]
+    custom_rel = rec.analyze(parser.parse_code(custom_cache_code)[0])[0]
+    stdlib_rel = rec.analyze(parser.parse_code(stdlib_cache_code)[0])[0]
+    lru_rel = rec.analyze(parser.parse_code(stdlib_lru_code)[0])[0]
+
+    assert local_rel.has_memoization is False
+    assert custom_rel.has_memoization is False
+    assert stdlib_rel.has_memoization is True
+    assert lru_rel.has_memoization is True
+    assert analyzer.analyze(parser.parse_code(stdlib_cache_code)[0]).time_complexity == "O(n)"
+    assert analyzer.analyze(parser.parse_code(stdlib_lru_code)[0]).time_complexity == "O(n)"
+
+    # Aliased imports of functools.cache and functools.lru_cache
+    aliased_cache_code = """
+from functools import cache as memo
+
+@memo
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+"""
+    aliased_lru_code = """
+from functools import lru_cache as lru_memo
+
+@lru_memo(maxsize=None)
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+"""
+    assert rec.analyze(parser.parse_code(aliased_cache_code)[0])[0].has_memoization is True
+    assert rec.analyze(parser.parse_code(aliased_lru_code)[0])[0].has_memoization is True
+    assert analyzer.analyze(parser.parse_code(aliased_cache_code)[0]).time_complexity == "O(n)"
+    assert analyzer.analyze(parser.parse_code(aliased_lru_code)[0]).time_complexity == "O(n)"
+
+    # Rebound imported decorator name must not activate memoization
+    rebound_cache_code = """
+from functools import cache
+cache = lambda fn: fn
+
+@cache
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+"""
+    assert rec.analyze(parser.parse_code(rebound_cache_code)[0])[0].has_memoization is False
+
+    # Unresolved external cache-like decorator must mark analysis PARTIAL
+    external_cache_code = """
+from custom_cache import cache_control
+
+@cache_control
+def fib(n):
+    if n <= 1:
+        return n
+    return fib(n - 1) + fib(n - 2)
+"""
+    assert rec.analyze(parser.parse_code(external_cache_code)[0])[0].has_memoization is False
+    ext_res = analyzer.analyze(parser.parse_code(external_cache_code)[0])
+    fib_analysis = next(f for f in ext_res.function_analyses if f["name"] == "fib")
+    assert fib_analysis["analysis_status"] == "PARTIAL"
+    assert fib_analysis["analysis_complete"] is False
+
+

@@ -2809,3 +2809,127 @@ def fixed_dict_rows(n):
         ("1D Dict Comprehension", "O(n)"),
         ("Linear Array Allocation", "O(n)"),
     ]
+
+
+def test_recursive_conditional_suite_allocations_accounted(analyzer: ComplexityAnalyzer):
+    """Allocations created inside if/try/with suites and kept live across recursive calls
+    must be registered in per-frame heap accounting (issue #116).
+    """
+    code_if = """
+def recurse(n):
+    if n <= 0:
+        return 0
+    if n % 2 == 0:
+        buffer = [0] * n
+    return recurse(n - 1)
+"""
+    res_if = analyzer.analyze(ast.parse(code_if))
+    assert res_if.space_breakdown.peak_live_heap == "O(n²)"
+    assert res_if.space_complexity == "O(n²)"
+
+    code_try = """
+def recurse_try(n):
+    if n <= 0:
+        return 0
+    try:
+        scratch = [0] * n
+    except RuntimeError:
+        scratch = []
+    return recurse_try(n - 1)
+"""
+    res_try = analyzer.analyze(ast.parse(code_try))
+    assert res_try.space_breakdown.peak_live_heap == "O(n²)"
+    assert res_try.space_complexity == "O(n²)"
+
+    # 1. Allocation inside try/finally remaining live across recursive call
+    code_try_finally = """
+def recurse_finally(n):
+    if n <= 0:
+        return 0
+    try:
+        frame_buf = [0] * n
+    finally:
+        pass
+    return recurse_finally(n - 1)
+"""
+    res_finally = analyzer.analyze(ast.parse(code_try_finally))
+    assert res_finally.space_breakdown.peak_live_heap == "O(n²)"
+    assert res_finally.space_complexity == "O(n²)"
+
+    # 2. Allocation created inside a loop body
+    code_loop = """
+def recurse_loop(n):
+    if n <= 0:
+        return 0
+    for _ in range(2):
+        loop_buf = [0] * n
+    return recurse_loop(n - 1)
+"""
+    res_loop = analyzer.analyze(ast.parse(code_loop))
+    assert res_loop.space_breakdown.peak_live_heap == "O(n²)"
+    assert res_loop.space_complexity == "O(n²)"
+
+    # 3. Allocation created inside a with suite
+    code_with = """
+def recurse_with(n, cm):
+    if n <= 0:
+        return 0
+    with cm:
+        ctx_buf = [0] * n
+    return recurse_with(n - 1, cm)
+"""
+    res_with = analyzer.analyze(ast.parse(code_with))
+    assert res_with.space_breakdown.peak_live_heap == "O(n²)"
+    assert res_with.space_complexity == "O(n²)"
+
+    # 4a. Non-escaping alias of a conditional allocation that is released before recursion
+    code_alias_released = """
+def recurse_alias_released(n):
+    if n <= 0:
+        return 0
+    if n % 2 == 0:
+        buf = [0] * n
+        alias = buf
+    else:
+        buf = []
+        alias = buf
+    del buf
+    del alias
+    return recurse_alias_released(n - 1)
+"""
+    res_alias_rel = analyzer.analyze(ast.parse(code_alias_released))
+    assert res_alias_rel.space_breakdown.peak_live_heap == "O(n)"
+    assert res_alias_rel.space_complexity == "O(n)"
+
+    # 4b. Escaping alias of a conditional allocation retains across frames
+    code_alias_escaped = """
+def recurse_alias_escaped(n, sink):
+    if n <= 0:
+        return 0
+    if n % 2 == 0:
+        buf = [0] * n
+        alias = buf
+        sink.append(alias)
+    del buf
+    return recurse_alias_escaped(n - 1, sink)
+"""
+    res_alias_esc = analyzer.analyze(ast.parse(code_alias_escaped))
+    assert res_alias_esc.space_breakdown.peak_live_heap == "O(n²)"
+    assert res_alias_esc.space_complexity == "O(n²)"
+
+    # 5. Mutually exclusive branch allocations yield conservative O(n^2) peak live heap
+    code_exclusive = """
+def recurse_exclusive(n):
+    if n <= 0:
+        return 0
+    if n % 2 == 0:
+        even_buf = [0] * n
+    else:
+        odd_buf = [0] * n
+    return recurse_exclusive(n - 1)
+"""
+    res_excl = analyzer.analyze(ast.parse(code_exclusive))
+    assert res_excl.space_breakdown.peak_live_heap == "O(n²)"
+    assert res_excl.space_complexity == "O(n²)"
+
+

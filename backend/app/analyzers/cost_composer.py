@@ -425,6 +425,14 @@ class CostComposer:
             )
             rec_class = recurrence_rel.solved_complexity
             known_time_class = ComplexityClass.dominant_of(known_time_class, rec_class)
+            if recurrence_rel.reduction_type == "in_loop" and not recurrence_rel.is_solved:
+                cost.unresolved_costs.append({
+                    "operation": "recursive loop branching",
+                    "line": getattr(func_info.node, "lineno", 1),
+                    "context": "recurrence",
+                    "loop_depth": 1,
+                    "reason": recurrence_rel.confidence_reasons[0],
+                })
             cost.detected_patterns.append(f"Recursive function '{func_info.name}'")
             reasoning_parts.append(
                 f"Extracted recurrence relation: {recurrence_rel.recurrence_str}. "
@@ -474,6 +482,10 @@ class CostComposer:
         # Check unknown decorators
         if func_info.has_unknown_decorator:
             cost.confidence = "MEDIUM" if cost.confidence == "HIGH" else cost.confidence
+            cost.cost_model_complete = False
+            cost.analysis_complete = False
+            if cost.analysis_status == "COMPLETE":
+                cost.analysis_status = "PARTIAL"
             cost.limitations.append(
                 f"Function '{func_info.name}' is wrapped with unknown decorator(s): {', '.join(func_info.decorators)}. "
                 "Runtime execution wrapping cannot be statically determined without decorator source."
