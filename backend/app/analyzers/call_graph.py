@@ -553,7 +553,7 @@ class CallGraph:
             index_counter += 1
             stack.append(v)
             on_stack.add(v)
-            return v, iter(self.adj_list.get(v, set()))
+            return v, iter(sorted(self.adj_list.get(v, set())))
 
         for root in vertices:
             if root in indices:
@@ -586,6 +586,7 @@ class CallGraph:
                         scc.append(w)
                         if w == v:
                             break
+                    scc.sort()
                     scc_list.append(scc)
                 if work:
                     parent = work[-1][0]

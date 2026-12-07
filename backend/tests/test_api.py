@@ -36,6 +36,24 @@ def test_analyze_valid_code(client: TestClient):
     assert len(data["graph"]["growth_points"]) > 0
 
 
+def test_analyze_recursive_range_reports_fixed_branching(client: TestClient):
+    response = client.post("/api/analyze", json={
+        "title": "Fixed recursive branching",
+        "code": """def repeat(n):
+    if n <= 0:
+        return 0
+    for _ in range(3):
+        repeat(n - 1)
+""",
+    })
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["time_complexity"] == "O(3^n)"
+    assert data["recurrence"]["expression"] == "T(n) = 3T(n - 1) + Θ(1)"
+    assert data["recurrence"]["branching_factor"] == 3
+
+
 def test_analyze_syntax_error(client: TestClient):
     payload = {
         "title": "Syntax Bug",

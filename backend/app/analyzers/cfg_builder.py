@@ -222,6 +222,26 @@ class _TryContext:
         self.finally_id = finally_id
 
 
+class _CleanupContext:
+    def __init__(
+        self,
+        loop_depth: int,
+        try_depth: int = 0,
+        edge_type: str = "finally_cleanup",
+    ):
+        self.loop_depth = loop_depth
+        self.try_depth = try_depth
+        self.edge_type = edge_type
+        # Maps (edge_type, target_id, label) -> list of source block_ids
+        self.pending_transfers: Dict[Tuple[str, str, str], List[str]] = {}
+
+    def add_pending(self, source_block_id: str, edge_type: str, target_id: str, label: str) -> None:
+        key = (edge_type, target_id, label)
+        sources = self.pending_transfers.setdefault(key, [])
+        if source_block_id not in sources:
+            sources.append(source_block_id)
+
+
 class CFGBuilder:
     """Constructs control flow graphs with maximal straight-line basic block decomposition."""
 
@@ -254,6 +274,7 @@ class CFGBuilder:
 
         self.loop_stack: List[_LoopContext] = []
         self.try_stack: List[_TryContext] = []
+        self.cleanup_stack: List[_CleanupContext] = []
         self.decision_points: Dict[str, int] = {}
         self.limitations: List[str] = []
         self.expr_temp_counter = 0
@@ -854,11 +875,74 @@ class CFGBuilder:
             elif isinstance(node, (ast.Yield, ast.YieldFrom)):
                 self._add_limitation("Generator yield/resume control flow is summarized")
 
+    def _active_cleanup_for_transfer(
+        self,
+        is_loop_transfer: bool,
+        target_try_depth: Optional[int] = None,
+    ) -> Optional[_CleanupContext]:
+        if not self.cleanup_stack:
+            return None
+        ctx = self.cleanup_stack[-1]
+        if is_loop_transfer and len(self.loop_stack) > ctx.loop_depth:
+            return None
+        if target_try_depth is not None and ctx.try_depth < target_try_depth:
+            return None
+        return ctx
+
+    def _route_abrupt_transfer(
+        self,
+        curr: BasicBlock,
+        edge_type: str,
+        target_id: str,
+        label: str,
+        is_loop_transfer: bool = False,
+        target_try_depth: Optional[int] = None,
+    ) -> None:
+        ctx = self._active_cleanup_for_transfer(is_loop_transfer, target_try_depth=target_try_depth)
+        if ctx is not None:
+            ctx.add_pending(curr.block_id, edge_type, target_id, label)
+        else:
+            self._add_edge(curr.block_id, target_id, edge_type=edge_type, label=label)
+
+    def _emit_specialized_cleanups(
+        self,
+        cleanup_ctx: _CleanupContext,
+        block_type: str,
+        label_prefix: str,
+        body_stmts: Optional[List[ast.stmt]] = None,
+    ) -> None:
+        for (edge_type, target_id, label), source_ids in cleanup_ctx.pending_transfers.items():
+            abrupt_cleanup = self._create_block(
+                block_type=block_type,
+                label=f"{label_prefix} ({label})",
+            )
+            for src_id in source_ids:
+                self._add_edge(
+                    src_id,
+                    abrupt_cleanup.block_id,
+                    edge_type=cleanup_ctx.edge_type,
+                    label=f"{label} -> cleanup",
+                )
+            fin_final = (
+                self._build_statements(body_stmts, current_block=abrupt_cleanup)
+                if body_stmts
+                else abrupt_cleanup
+            )
+            if fin_final and not fin_final.is_unreachable and fin_final.terminator_type == "fallthrough":
+                self._route_abrupt_transfer(
+                    fin_final,
+                    edge_type=edge_type,
+                    target_id=target_id,
+                    label=label,
+                    is_loop_transfer=(edge_type in ("break", "continue")),
+                    target_try_depth=len(self.try_stack) if edge_type == "except_dispatch" else None,
+                )
+
     def _handle_return(self, stmt: ast.Return, curr: BasicBlock) -> BasicBlock:
         self._inspect_statement_expressions(stmt)
         curr.add_statement(stmt)
         curr.terminator_type = "return"
-        self._add_edge(curr.block_id, self.exit_id, edge_type="return", label="return")
+        self._route_abrupt_transfer(curr, edge_type="return", target_id=self.exit_id, label="return")
         return curr
 
     def _handle_raise(self, stmt: ast.Raise, curr: BasicBlock) -> BasicBlock:
@@ -867,35 +951,51 @@ class CFGBuilder:
         curr.terminator_type = "raise"
         if self.try_stack:
             try_ctx = self.try_stack[-1]
+            cleanup_inside_try = (
+                bool(self.cleanup_stack)
+                and self.cleanup_stack[-1].try_depth >= len(self.try_stack)
+            )
             for h_id in try_ctx.handler_ids:
-                self._add_edge(curr.block_id, h_id, edge_type="except_dispatch", label="except_dispatch (candidate)")
-            if try_ctx.finally_id:
-                self._add_edge(curr.block_id, try_ctx.finally_id, edge_type="finally_cleanup", label="raise (unhandled)")
-            else:
-                self._add_edge(curr.block_id, self.exit_id, edge_type="raise", label="raise (unhandled)")
+                if cleanup_inside_try:
+                    self._route_abrupt_transfer(
+                        curr,
+                        edge_type="except_dispatch",
+                        target_id=h_id,
+                        label="except_dispatch (candidate)",
+                        target_try_depth=len(self.try_stack),
+                    )
+                else:
+                    self._add_edge(curr.block_id, h_id, edge_type="except_dispatch", label="except_dispatch (candidate)")
+            self._route_abrupt_transfer(curr, edge_type="raise", target_id=self.exit_id, label="raise (unhandled)")
             self._add_limitation("Exception flow does not represent all statement-level implicit exceptions")
         else:
-            self._add_edge(curr.block_id, self.exit_id, edge_type="raise", label="raise")
+            self._route_abrupt_transfer(curr, edge_type="raise", target_id=self.exit_id, label="raise")
         return curr
 
     def _handle_break(self, stmt: ast.Break, curr: BasicBlock) -> BasicBlock:
         curr.add_statement(stmt)
         curr.terminator_type = "break"
-        if self.loop_stack:
-            target_id = self.loop_stack[-1].exit_id
-            self._add_edge(curr.block_id, target_id, edge_type="break", label="break")
-        else:
-            self._add_edge(curr.block_id, self.exit_id, edge_type="break", label="break")
+        target_id = self.loop_stack[-1].exit_id if self.loop_stack else self.exit_id
+        self._route_abrupt_transfer(
+            curr,
+            edge_type="break",
+            target_id=target_id,
+            label="break",
+            is_loop_transfer=True,
+        )
         return curr
 
     def _handle_continue(self, stmt: ast.Continue, curr: BasicBlock) -> BasicBlock:
         curr.add_statement(stmt)
         curr.terminator_type = "continue"
-        if self.loop_stack:
-            target_id = self.loop_stack[-1].header_id
-            self._add_edge(curr.block_id, target_id, edge_type="continue", label="continue")
-        else:
-            self._add_edge(curr.block_id, self.entry_id, edge_type="continue", label="continue")
+        target_id = self.loop_stack[-1].header_id if self.loop_stack else self.entry_id
+        self._route_abrupt_transfer(
+            curr,
+            edge_type="continue",
+            target_id=target_id,
+            label="continue",
+            is_loop_transfer=True,
+        )
         return curr
 
     def _handle_if(self, stmt: ast.If, curr: BasicBlock) -> BasicBlock:
@@ -1122,22 +1222,37 @@ class CFGBuilder:
         return next_block
 
     def _handle_with(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
-        with_label = ast.unparse(stmt.items[0]) if hasattr(stmt, "items") and stmt.items else "with"
-        with_header = self._create_block(block_type="basic_block", label=f"with {with_label}", lineno=stmt.lineno)
+        is_async = isinstance(stmt, ast.AsyncWith)
+        prefix = "async with" if is_async else "with"
+        with_label = ast.unparse(stmt.items[0]) if hasattr(stmt, "items") and stmt.items else prefix
+        with_header = self._create_block(block_type="basic_block", label=f"{prefix} {with_label}", lineno=stmt.lineno)
         with_header.statements.append(stmt)
         self._add_edge(curr.block_id, with_header.block_id, edge_type="fallthrough")
 
+        cleanup_label = "AsyncWith Cleanup" if is_async else "With Cleanup"
+        cleanup_ctx = _CleanupContext(len(self.loop_stack), len(self.try_stack), edge_type="with_cleanup")
+        self.cleanup_stack.append(cleanup_ctx)
         body_final = self._build_statements(stmt.body, current_block=with_header)
-        cleanup_block = self._create_block(block_type="basic_block", label="With Cleanup")
+        self.cleanup_stack.pop()
+
+        cleanup_block = self._create_block(block_type="basic_block", label=cleanup_label)
         if body_final and not body_final.is_unreachable and body_final.terminator_type == "fallthrough":
             self._add_edge(body_final.block_id, cleanup_block.block_id, edge_type="fallthrough")
 
+        if any(edge_type == "raise" for edge_type, _, _ in cleanup_ctx.pending_transfers):
+            self._add_limitation(
+                "Context-manager __exit__/__aexit__ exception suppression cannot be statically proven without execution"
+            )
+
+        self._emit_specialized_cleanups(
+            cleanup_ctx,
+            block_type="basic_block",
+            label_prefix=cleanup_label,
+        )
         return cleanup_block
 
     def _handle_try(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
         self._add_limitation("Exception flow does not represent all statement-level implicit exceptions")
-        if getattr(stmt, "finalbody", None):
-            self._add_limitation("Finally cleanup transitions on abrupt control transfers (return/break/raise/continue) are summarized")
         handler_count = len(stmt.handlers)
         self._record_decision("except_handler", handler_count)
 
@@ -1155,6 +1270,13 @@ class CFGBuilder:
             self._add_edge(try_start.block_id, h_block.block_id, edge_type="except_dispatch", label="except")
 
         self.try_stack.append(_TryContext([h.block_id for h in handler_blocks], finally_block.block_id if stmt.finalbody else None))
+        cleanup_ctx = (
+            _CleanupContext(len(self.loop_stack), len(self.try_stack) - 1, edge_type="finally_cleanup")
+            if stmt.finalbody
+            else None
+        )
+        if cleanup_ctx is not None:
+            self.cleanup_stack.append(cleanup_ctx)
 
         try_final = self._build_statements(stmt.body, current_block=try_start)
         if stmt.orelse:
@@ -1173,12 +1295,21 @@ class CFGBuilder:
             if h_final and not h_final.is_unreachable and h_final.terminator_type == "fallthrough":
                 self._add_edge(h_final.block_id, finally_block.block_id, edge_type="fallthrough")
 
+        if cleanup_ctx is not None:
+            self.cleanup_stack.pop()
         self.try_stack.pop()
 
         if stmt.finalbody:
             fin_final = self._build_statements(stmt.finalbody, current_block=finally_block)
             if fin_final and not fin_final.is_unreachable and fin_final.terminator_type == "fallthrough":
                 self._add_edge(fin_final.block_id, join_block.block_id, edge_type="fallthrough")
+            if cleanup_ctx is not None:
+                self._emit_specialized_cleanups(
+                    cleanup_ctx,
+                    block_type="finally_block",
+                    label_prefix="Finally",
+                    body_stmts=stmt.finalbody,
+                )
 
         return join_block
 

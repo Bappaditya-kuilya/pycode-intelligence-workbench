@@ -245,7 +245,8 @@ def try_finally_check(x):
         cfg = cfgs["try_finally_check@2"]
 
         assert cfg.cyclomatic_status == "PARTIAL"
-        assert "Finally cleanup transitions on abrupt control transfers (return/break/raise/continue) are summarized" in cfg.limitations
+        assert "Finally cleanup transitions on abrupt control transfers (return/break/raise/continue) are summarized" not in cfg.limitations
+        assert any(e.edge_type == "finally_cleanup" for e in cfg.edges)
         assert "Exception flow does not represent all statement-level implicit exceptions" in cfg.limitations
         # Verify candidate dispatch edge exists
         edge_types = [e.edge_type for e in cfg.edges]
