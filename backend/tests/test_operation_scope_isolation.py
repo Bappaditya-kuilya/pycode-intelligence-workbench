@@ -806,3 +806,151 @@ def test_nested_function_annotation_behavior_is_preserved():
     _, fa = _analyses(ANNOTATED)
     assert "Sequential call to 'sorted' (O(n log n))" in fa["outer"]["patterns"]
     assert fa["outer"]["analysis_status"] == "COMPLETE"
+
+
+# ------------------------------------------------------------------------------
+# Loop post-state type inference (possibly-zero-iteration paths)
+# ------------------------------------------------------------------------------
+
+
+def test_unknown_for_loop_preserves_pre_loop_membership_type():
+    tree = _tree("""
+        def contains(items, reset_events, needle):
+            target = list(items)
+            for event in reset_events:
+                target = set()
+            return needle in target
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "contains"))
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership and membership[-1]["cost"] == "O(n)"
+
+
+def test_constant_empty_for_loop_preserves_pre_loop_type():
+    tree = _tree("""
+        def check(items, needle):
+            target = set(items)
+            for event in []:
+                target = list()
+            return needle in target
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "check"))
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership and membership[-1]["cost"] == "O(1)"
+
+
+def test_loop_list_to_set_reassignment_becomes_unknown():
+    tree = _tree("""
+        def check(items, needle):
+            target = list(items)
+            for event in items:
+                target = set()
+            return needle in target
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "check"))
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership and membership[-1]["cost"] == "O(n)"
+
+
+def test_constant_positive_loop_with_break_merges_break_and_body_paths():
+    tree = _tree("""
+        def check(items, needle):
+            target = set(items)
+            for event in [1]:
+                target = list()
+                break
+            return needle in target
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "check"))
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership and membership[-1]["cost"] == "O(n)"
+
+
+# ------------------------------------------------------------------------------
+# Loop continue and literal-iteration soundness regressions
+# ------------------------------------------------------------------------------
+
+
+def test_conditional_continue_and_break_merges_continue_type():
+    tree = _tree("""
+        def contains(items, needle, condition):
+            target = set(items)
+            for event in items:
+                if condition:
+                    target = list(items)
+                    continue
+                else:
+                    break
+            return needle in target
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "contains"))
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership and membership[-1]["cost"] == "O(n)"
+
+
+def test_dict_unpacking_empty_iterable_preserves_pre_loop_type():
+    tree = _tree("""
+        def contains(items, needle):
+            target = list(items)
+            for event in {**{}}:
+                target = set(items)
+            return needle in target
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "contains"))
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership and membership[-1]["cost"] == "O(n)"
+
+
+def test_starred_empty_list_preserves_pre_loop_type():
+    tree = _tree("""
+        def contains(items, needle):
+            target = list(items)
+            for event in [*[]]:
+                target = set(items)
+            return needle in target
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "contains"))
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership and membership[-1]["cost"] == "O(n)"
+
+
+def test_shadowed_range_parameter_preserves_pre_loop_type():
+    tree = _tree("""
+        def contains(items, needle, range):
+            target = list(items)
+            for event in range(1):
+                target = set(items)
+            return needle in target
+    """)
+    report = OperationAnalyzer().analyze(_func(tree, "contains"))
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership and membership[-1]["cost"] == "O(n)"
+
+
+# ------------------------------------------------------------------------------
+# Module-level range rebinding: post-loop type inference
+# ------------------------------------------------------------------------------
+
+
+def test_module_range_rebinding_preserves_post_loop_list_membership():
+    tree = _tree("""
+        def empty_range(*args):
+            return []
+
+        range = empty_range
+
+        def contains(items, needle):
+            target = list(items)
+            for _ in range(1):
+                target = set(items)
+            return needle in target
+    """)
+
+    contains = _func(tree, "contains")
+    report = OperationAnalyzer().analyze(contains, eager_annotations=True, module_tree=tree)
+    membership = [op for op in report.operations if op["name"] == "membership"]
+    assert membership
+    assert membership[-1]["cost"] == "O(n)"
+
+    result, fa = _analyses(ast.unparse(tree))
+    assert fa["contains"]["time_complexity"] in ("O(n)", "O(n*m)", "Unknown (contains unresolved operations)")
