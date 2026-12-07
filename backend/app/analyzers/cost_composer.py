@@ -2,12 +2,12 @@ import ast
 from typing import Dict, Any, List, Optional, Set, Tuple
 
 from app.analyzers.complexity_classes import ComplexityClass
-from app.analyzers.function_index import FunctionInfo, FunctionIndex, BUILTIN_OPERATIONS, iter_execution_nodes
+from app.analyzers.function_index import FunctionInfo, FunctionIndex, BUILTIN_OPERATIONS, iter_execution_nodes, iter_scope_nodes
 from app.analyzers.call_graph import CallGraph, CallSite, RecursionComponent
 from app.analyzers.loop_analyzer import LoopAnalyzer, LoopInfo
 from app.analyzers.recursion_analyzer import RecursionAnalyzer
 from app.analyzers.recurrence_solver import RecurrenceRelation, RecurrenceSolver
-from app.analyzers.operation_analyzer import OperationAnalyzer, OperationReport
+from app.analyzers.operation_analyzer import LocalTypeInference, OperationAnalyzer, OperationReport
 from app.schemas.analysis import SpaceBreakdown, RecurrenceInfo
 
 
@@ -50,7 +50,7 @@ BUILTIN_METHOD_COST_MODEL: Dict[str, ComplexityClass] = {
     "remove": ComplexityClass.linear(),
     "count": ComplexityClass.linear(),
     "index": ComplexityClass.linear(),
-    "clear": ComplexityClass.constant(),
+    "clear": ComplexityClass.linear(),
     "copy": ComplexityClass.linear(),
     "add": ComplexityClass.constant(),
     "discard": ComplexityClass.constant(),
@@ -60,6 +60,104 @@ BUILTIN_METHOD_COST_MODEL: Dict[str, ComplexityClass] = {
     "values": ComplexityClass.constant(),
     "items": ComplexityClass.constant(),
 }
+
+
+# Methods that never add entries: a collection built from a fixed-size
+# literal stays fixed-size however often these are called on it.
+_NON_GROWING_METHODS = frozenset({
+    "clear", "pop", "popitem", "remove", "discard", "get", "copy",
+    "index", "count", "keys", "values", "items", "sort", "reverse",
+})
+
+
+def _is_fixed_size_literal(node: Optional[ast.AST]) -> bool:
+    """Return True for a list, tuple, set or dict literal with a fixed number of entries."""
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return not any(isinstance(elt, ast.Starred) for elt in node.elts)
+    if isinstance(node, ast.Dict):
+        return all(key is not None for key in node.keys)
+    return False
+
+
+def _is_fixed_size_local(scope: Optional[ast.AST], name: str) -> bool:
+    """Return True when ``name`` is provably a fixed-size collection in ``scope``.
+
+    Every binding of ``name`` must be a plain assignment of a fixed-size
+    literal, and every other use must be ``len(name)`` or a non-growing
+    method call on it. Any other use (a parameter, an argument, a return
+    value, an alias, a subscript store, an augmented assignment, a growing
+    method, a global or nonlocal declaration) leaves the size unproven.
+    """
+    if scope is None or not name:
+        return False
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        params = scope.args
+        param_names = {a.arg for a in params.posonlyargs + params.args + params.kwonlyargs}
+        param_names.update(a.arg for a in (params.vararg, params.kwarg) if a is not None)
+        if name in param_names:
+            return False
+
+    accepted: Set[int] = set()
+    bound = False
+    for node in ast.walk(scope):
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return False
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+            if len(node.targets) != 1 or not _is_fixed_size_literal(node.value):
+                return False
+            accepted.add(id(node.targets[0]))
+            bound = True
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
+            if node.value is not None:
+                if not _is_fixed_size_literal(node.value):
+                    return False
+                bound = True
+            accepted.add(id(node.target))
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == name
+            and node.func.attr in _NON_GROWING_METHODS
+        ):
+            accepted.add(id(node.func.value))
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "len"
+            and len(node.args) == 1
+            and isinstance(node.args[0], ast.Name)
+            and node.args[0].id == name
+        ):
+            accepted.add(id(node.args[0]))
+
+    if not bound:
+        return False
+    return all(
+        id(node) in accepted
+        for node in ast.walk(scope)
+        if isinstance(node, ast.Name) and node.id == name
+    )
+
+
+def _receiver_annotation(scope: Optional[ast.AST], name: str) -> Optional[ast.AST]:
+    """The annotation declared for ``name`` in ``scope`` (parameter or annotated assignment), if any."""
+    if scope is None or not name:
+        return None
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        params = scope.args
+        for arg in params.posonlyargs + params.args + params.kwonlyargs + [params.vararg, params.kwarg]:
+            if arg is not None and arg.arg == name and arg.annotation is not None:
+                return arg.annotation
+        body = list(scope.body)
+    elif isinstance(scope, ast.Module):
+        body = list(scope.body)
+    else:
+        return None
+    for node in iter_scope_nodes(body):
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
+            return node.annotation
+    return None
 
 
 class FunctionCost:
@@ -910,11 +1008,25 @@ class CostComposer:
         return None
 
     def _resolve_container_method_cost(
-        self, call_node: ast.Call, method_name: str
+        self, call_node: ast.Call, method_name: str, scope_node: Optional[ast.AST] = None
     ) -> Tuple[ComplexityClass, bool, str]:
         receiver_name = ""
         if isinstance(call_node.func, ast.Attribute) and isinstance(call_node.func.value, ast.Name):
             receiver_name = call_node.func.value.id
+
+        if method_name == "clear":
+            receiver = call_node.func.value if isinstance(call_node.func, ast.Attribute) else None
+            annotation = _receiver_annotation(scope_node, receiver_name)
+            if annotation is not None and LocalTypeInference.infer_annotation_type(annotation) not in ("list", "dict", "set"):
+                declared = ast.unparse(annotation) if hasattr(ast, "unparse") else "custom type"
+                return (
+                    ComplexityClass.unknown(f"clear() on non-built-in type '{declared}'"),
+                    False,
+                    f"clear() on '{receiver_name}' declared as '{declared}', which is not an established built-in container",
+                )
+            if _is_fixed_size_literal(receiver) or _is_fixed_size_local(scope_node, receiver_name):
+                return ComplexityClass.constant(), True, f"Container method 'clear' releases a fixed number of entries in O(1) time on fixed-size literal '{receiver_name or 'literal'}'"
+            return ComplexityClass.linear(), True, f"Container method 'clear' releases every retained entry in O(n) time on '{receiver_name}' (assuming standard built-in type)"
 
         if method_name == "pop":
             if call_node.args:
@@ -942,7 +1054,7 @@ class CostComposer:
         if method_name in ("extend", "copy", "remove", "count", "index", "update"):
             return ComplexityClass.linear(), True, f"Container method '{method_name}' traverses elements in O(n) time on '{receiver_name}' (assuming standard built-in type)"
 
-        if method_name in ("append", "add", "discard", "clear", "get", "keys", "values", "items"):
+        if method_name in ("append", "add", "discard", "get", "keys", "values", "items"):
             return ComplexityClass.constant(), True, f"Container method '{method_name}' executes in O(1) amortized/average time on '{receiver_name}' (assuming standard hash/array distribution)"
 
         return ComplexityClass.unknown(f"unknown method '{method_name}'"), False, f"Unknown method '{method_name}' on '{receiver_name}'"
@@ -1209,9 +1321,16 @@ class CostComposer:
         # Check known standard container methods (append, pop, insert, etc.)
         if site.call_node and isinstance(site.call_node.func, ast.Attribute):
             method_name = site.call_node.func.attr
-            c_cost, is_valid, desc = self._resolve_container_method_cost(site.call_node, method_name)
+            caller_info = self.index.functions.get(site.caller_id)
+            c_cost, is_valid, desc = self._resolve_container_method_cost(
+                site.call_node, method_name, caller_info.node if caller_info else None
+            )
             if is_valid:
                 return c_cost, True, desc
+            if method_name == "clear":
+                # The receiver is declared as a non-built-in type: keep it unresolved
+                # instead of applying the built-in method model by name.
+                return c_cost, False, desc
 
         if site.callee_name in BUILTIN_METHOD_COST_MODEL:
             return BUILTIN_METHOD_COST_MODEL[site.callee_name], True, f"Standard container method '{site.callee_name}'"
