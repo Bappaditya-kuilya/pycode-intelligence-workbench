@@ -1222,6 +1222,8 @@ class RecursionAnalyzer:
         vararg_name = func_node.args.vararg.arg if func_node.args.vararg is not None else None
         kwarg_name = func_node.args.kwarg.arg if func_node.args.kwarg is not None else None
 
+        effective: Dict[str, ast.expr] = {}
+
         positional_index = 0
         for arg in call.args:
             if isinstance(arg, ast.Starred):
@@ -1229,32 +1231,51 @@ class RecursionAnalyzer:
                 if isinstance(unpacked, (ast.Tuple, ast.List)):
                     for unpacked_arg in unpacked.elts:
                         if positional_index < len(positional_names):
-                            yield positional_names[positional_index], unpacked_arg
+                            effective[positional_names[positional_index]] = unpacked_arg
                         elif vararg_name is not None:
-                            yield vararg_name, unpacked_arg
+                            effective[vararg_name] = unpacked_arg
                         positional_index += 1
-                elif vararg_name is not None:
-                    yield vararg_name, unpacked
                 continue
+
             if positional_index < len(positional_names):
-                yield positional_names[positional_index], arg
+                effective[positional_names[positional_index]] = arg
             elif vararg_name is not None:
-                yield vararg_name, arg
+                effective[vararg_name] = arg
             positional_index += 1
+
+        named_parameters = set(poskw_names) | set(kwonly_names)
+
+        def process_literal_dict(dictionary: ast.Dict) -> None:
+            for dict_key, dict_value in zip(dictionary.keys, dictionary.values):
+                if dict_key is None:
+                    # An unknown dictionary expansion can overwrite any named key.
+                    for parameter_name in named_parameters:
+                        effective.pop(parameter_name, None)
+                    continue
+
+                if isinstance(dict_key, ast.Constant) and isinstance(dict_key.value, str):
+                    parameter_name = dict_key.value
+                    if parameter_name in named_parameters:
+                        effective[parameter_name] = dict_value
+                    elif kwarg_name is not None:
+                        effective[kwarg_name] = dict_value
+                else:
+                    # Dynamic keys may resolve to any named parameter.
+                    for parameter_name in named_parameters:
+                        effective.pop(parameter_name, None)
 
         for keyword in call.keywords:
             if keyword.arg is not None:
-                if keyword.arg in poskw_names:
-                    yield keyword.arg, keyword.value
-                elif keyword.arg in kwonly_names:
-                    yield keyword.arg, keyword.value
+                if keyword.arg in poskw_names or keyword.arg in kwonly_names:
+                    effective[keyword.arg] = keyword.value
                 elif kwarg_name is not None:
-                    yield kwarg_name, keyword.value
+                    effective[kwarg_name] = keyword.value
             elif isinstance(keyword.value, ast.Dict):
-                for dict_key, dict_value in zip(keyword.value.keys, keyword.value.values):
-                    if isinstance(dict_key, ast.Constant) and isinstance(dict_key.value, str):
-                        parameter_name = dict_key.value
-                        if parameter_name in poskw_names or parameter_name in kwonly_names:
-                            yield parameter_name, dict_value
-                        elif kwarg_name is not None:
-                            yield kwarg_name, dict_value
+                process_literal_dict(keyword.value)
+            else:
+                # Dynamic **mapping expressions may overwrite any named parameter.
+                for parameter_name in named_parameters:
+                    effective.pop(parameter_name, None)
+
+        for parameter_name, argument in effective.items():
+            yield parameter_name, argument

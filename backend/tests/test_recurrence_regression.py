@@ -427,6 +427,53 @@ def halve(*, n, **kwargs):
     assert result.space_breakdown.recursion_stack == "O(n)"
 
 
+def test_duplicate_dictionary_key_uses_last_value(analyzer, parser):
+    """Duplicate ** dictionary keys use Python's last-write-wins semantics."""
+    code = """
+def halve(*, n):
+    if n <= 1:
+        return 1
+    return halve(**{"n": n // 2, "n": n})
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    result = analyzer.analyze(tree)
+    assert result.time_complexity == "O(n)"
+    assert result.space_breakdown.recursion_stack == "O(n)"
+
+
+def test_unknown_unpacking_after_known_key_is_conservative(analyzer, parser):
+    """An unresolved expansion after a known n key may overwrite n."""
+    code = """
+def halve(*, n):
+    payload = {"n": n}
+    if n <= 1:
+        return 1
+    return halve(**{"n": n // 2, **payload})
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    result = analyzer.analyze(tree)
+    assert result.time_complexity == "O(n)"
+    assert result.space_breakdown.recursion_stack == "O(n)"
+
+
+def test_unknown_unpacking_before_known_key_remains_resolvable(analyzer, parser):
+    """A later known key wins after an earlier unresolved expansion."""
+    code = """
+def halve(*, n):
+    payload = {"m": 1}
+    if n <= 1:
+        return 1
+    return halve(**{**payload, "n": n // 2})
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    result = analyzer.analyze(tree)
+    assert result.time_complexity == "O(log n)"
+    assert result.space_breakdown.recursion_stack == "O(log n)"
+
+
 def test_positional_only_variadic_and_kwargs_arguments(analyzer, parser):
     """All Python parameter kinds participate in recursive argument mapping."""
     posonly_code = """
