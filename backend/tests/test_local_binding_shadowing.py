@@ -1526,7 +1526,7 @@ def transform(values):
     # The definition on line 8 makes the binding certain once the module has
     # finished, which is why the end state alone cannot judge this call.
     assert index.wildcard_uncertain_globals == {}
-    assert index.wildcard_import_lines == [4]
+    assert index.wildcard_import_positions == [(4, 0)]
     assert [
         (site.lineno, site.is_resolved, site.unresolved_reason)
         for site in _sites(module, "transform")
@@ -1577,7 +1577,7 @@ transform([2])
     module = index.functions["<module>"]
     transform = _by_qualname(index, "transform")
 
-    assert index.wildcard_import_lines == [1, 8]
+    assert index.wildcard_import_positions == [(1, 0), (8, 0)]
     first, second = sorted(_sites(module, "transform"), key=lambda s: s.lineno)
     assert (first.lineno, first.is_resolved, first.callee_id) == (
         6, True, transform.func_id,
@@ -1585,3 +1585,70 @@ transform([2])
     assert (second.lineno, second.is_resolved, second.unresolved_reason) == (
         10, False, WILDCARD_REASON,
     )
+
+
+def test_a_definition_below_the_loop_does_not_clear_uncertainty_inside_it():
+    """Statements under the loop have not run while the loop is still going."""
+    index, graph = _build("""\
+def transform(values):
+    return len(values)
+
+for i in range(2):
+    transform([i])
+    from external_module import *
+
+def transform(values):
+    return len(values)
+""")
+    module = index.functions["<module>"]
+
+    # The module ends on the definition at line 8, so the end state is certain
+    # -- but the call is reached again on iteration 2, before that line runs.
+    assert index.wildcard_uncertain_globals == {}
+    assert index.wildcard_reentrant_ranges == [(4, 6)]
+    assert [
+        (site.lineno, site.is_resolved, site.unresolved_reason)
+        for site in _sites(module, "transform")
+    ] == [(5, False, WILDCARD_REASON)]
+    assert graph.adj_list["<module>"] == set()
+
+
+# ``;`` puts statements on one line, so the column decides which ran first.
+WILDCARD_SAME_LINE_SOURCES = [
+    ("import_then_call", """\
+def transform(values):
+    return len(values)
+
+from external_module import *; transform([1])
+""", False),
+    ("call_then_import", """\
+def transform(values):
+    return len(values)
+
+transform([1]); from external_module import *
+""", True),
+]
+
+
+@pytest.mark.parametrize(
+    "source,resolves",
+    [case[1:] for case in WILDCARD_SAME_LINE_SOURCES],
+    ids=[case[0] for case in WILDCARD_SAME_LINE_SOURCES],
+)
+def test_same_line_statement_order_decides_the_call(source, resolves):
+    """A call sharing its line with the import is ordered by column, not line."""
+    compile(source, "<wildcard-case>", "exec")
+
+    index, graph = _build(source)
+    module = index.functions["<module>"]
+    transform = _by_qualname(index, "transform")
+    (site,) = _sites(module, "transform")
+
+    assert site.lineno == 4
+    assert site.is_resolved is resolves
+    if resolves:
+        assert site.callee_id == transform.func_id
+        assert transform.func_id in graph.adj_list["<module>"]
+    else:
+        assert site.unresolved_reason == WILDCARD_REASON
+        assert graph.adj_list["<module>"] == set()

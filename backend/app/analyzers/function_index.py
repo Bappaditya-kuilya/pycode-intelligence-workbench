@@ -513,8 +513,10 @@ class FunctionIndex:
         self.name_origins: Dict[str, Set[str]] = {}
         # Class short name -> __init_subclass__ hooks defined on that class.
         self.init_subclass_hooks: Dict[str, List[FunctionInfo]] = {}
-        # Module-level ``from ... import *`` lines, in source order.
-        self.wildcard_import_lines: List[int] = []
+        # ``(line, column)`` of each module-level ``from ... import *``, in
+        # execution order. The column matters because ``;`` puts several
+        # statements on one line.
+        self.wildcard_import_positions: List[Tuple[int, int]] = []
         # Line spans of module-level loops containing one of those imports: a
         # call written above the import still reaches it again on a later
         # iteration, so its source position alone cannot clear it.
@@ -681,8 +683,8 @@ class FunctionIndex:
         which static analysis cannot know without importing it. Rather than
         invent those names, three facts are recorded:
 
-        ``wildcard_import_lines``
-            where the imports execute, in source order.
+        ``wildcard_import_positions``
+            the ``(line, column)`` where each import executes, in order.
         ``wildcard_reentrant_ranges``
             the line spans of module-level loops that contain one. A call
             written above the import inside such a loop reaches it again on a
@@ -705,7 +707,7 @@ class FunctionIndex:
         the ``def`` and ``class`` bodies - and Python allows ``import *`` at
         module level only.
         """
-        wildcard_lines: List[int] = []
+        positions: List[Tuple[int, int]] = []
         loops: List[ast.stmt] = []
         for node in iter_binding_nodes(
             tree.body, eager_annotations=self.eager_annotations
@@ -713,12 +715,12 @@ class FunctionIndex:
             if isinstance(node, ast.ImportFrom) and any(
                 alias.name == "*" for alias in node.names
             ):
-                wildcard_lines.append(node.lineno)
+                positions.append((node.lineno, node.col_offset))
             elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
                 loops.append(node)
 
-        self.wildcard_import_lines = sorted(wildcard_lines)
-        if not self.wildcard_import_lines:
+        self.wildcard_import_positions = sorted(positions)
+        if not self.wildcard_import_positions:
             return
 
         # A statement's line span is contiguous and ``import *`` is illegal
@@ -727,7 +729,10 @@ class FunctionIndex:
         # ``for ... else`` suite too, which only makes the answer safer.
         for loop in loops:
             end = getattr(loop, "end_lineno", None) or loop.lineno
-            if any(loop.lineno <= line <= end for line in self.wildcard_import_lines):
+            if any(
+                loop.lineno <= line <= end
+                for line, _ in self.wildcard_import_positions
+            ):
                 self.wildcard_reentrant_ranges.append((loop.lineno, end))
 
         for name, funcs in self.name_to_funcs.items():
@@ -737,7 +742,9 @@ class FunctionIndex:
             # wildcard import counts as later than it.
             certain_from = max(self._module_definition_lines(name), default=0)
             exposed = [
-                line for line in self.wildcard_import_lines if line > certain_from
+                line
+                for line, _ in self.wildcard_import_positions
+                if line > certain_from
             ]
             if exposed:
                 self.wildcard_uncertain_globals[name] = exposed[0]
@@ -1137,39 +1144,53 @@ class FunctionIndex:
         return bound_names(node)
 
     def _wildcard_may_rebind(
-        self, name: str, caller: FunctionInfo, call_lineno: int
+        self, name: str, caller: FunctionInfo, call_position: Tuple[int, int]
     ) -> bool:
         """Whether a module-level ``import *`` may have replaced the global ``name`` here.
 
-        The module binds names in source order, so the answer depends on where
-        the call runs and not only on which imports exist.
+        A function body carries one static resolution for all its invocations
+        and runs after module initialisation, so it is judged by the state the
+        module ends in.
 
-        A module-level call runs once, at its own line, so only the imports
-        above it matter, and an unconditional ``def`` between the last of those
-        and the call rebinds the name itself. Judging such a call by the state
-        the module ends in would be wrong in both directions: a later
-        definition would clear a call that ran while the imported binding was
-        live, and an earlier call would be blamed for an import it precedes.
+        Module-level code runs in statement order, so a module-level call is
+        judged where it runs: only the imports executing before it count, and
+        only an unconditional ``def`` between the last of those and the call
+        re-establishes the binding. Judging such a call by the end state would
+        be wrong in both directions - a later definition would clear a call
+        that ran while the imported binding was live, and an earlier call would
+        be blamed for an import it precedes. Positions are ``(line, column)``
+        because ``;`` puts several statements on one line, so
+        ``from m import *; f()`` and ``f(); from m import *`` differ.
 
-        Everything else is judged by the end state. A function body carries one
-        static resolution for all its invocations and runs after module
-        initialisation; and a module-level call inside a loop that also
-        contains a wildcard import is reached again by a later iteration, after
-        the import has executed.
+        A call inside a loop containing a wildcard import is reached again by a
+        later iteration, after everything the loop executes. Its boundary is
+        therefore the end of the outermost such loop, not the end of the
+        module: statements below the loop have not run yet, so a definition
+        there cannot establish what the call sees.
         """
-        if caller.func_id != "<module>" or any(
-            start <= call_lineno <= end for start, end in self.wildcard_reentrant_ranges
-        ):
+        if caller.func_id != "<module>":
             return name in self.wildcard_uncertain_globals
 
+        boundary = call_position
+        reentrant_ends = [
+            end
+            for start, end in self.wildcard_reentrant_ranges
+            if start <= call_position[0] <= end
+        ]
+        if reentrant_ends:
+            boundary = (max(reentrant_ends) + 1, 0)
+
         imports_before = [
-            line for line in self.wildcard_import_lines if line < call_lineno
+            position
+            for position in self.wildcard_import_positions
+            if position < boundary
         ]
         if not imports_before:
             return False
         last_import = imports_before[-1]
+        # A module-level ``def`` cannot follow a ``;``, so column 0 is exact.
         return not any(
-            last_import < definition < call_lineno
+            last_import < (definition, 0) < boundary
             for definition in self._module_definition_lines(name)
         )
 
@@ -1178,7 +1199,7 @@ class FunctionIndex:
         caller: FunctionInfo,
         candidate: FunctionInfo,
         name: str,
-        call_lineno: int,
+        call_position: Tuple[int, int],
     ) -> Tuple[Optional[FunctionInfo], Optional[str]]:
         """``candidate`` as the call target, unless a wildcard import may have replaced it.
 
@@ -1186,9 +1207,12 @@ class FunctionIndex:
         its enclosing function's scope and a method in its class namespace, so
         both resolve unchanged whatever the module imports.
         """
-        if candidate.parent_scope_id != "<module>" or not self.wildcard_import_lines:
+        if (
+            candidate.parent_scope_id != "<module>"
+            or not self.wildcard_import_positions
+        ):
             return candidate, None
-        if not self._wildcard_may_rebind(name, caller, call_lineno):
+        if not self._wildcard_may_rebind(name, caller, call_position):
             return candidate, None
         # A possible rebinding, not a proven one: the name may still denote
         # ``candidate`` at run time, which is why this is reported as ambiguous
@@ -1216,7 +1240,7 @@ class FunctionIndex:
             # the same global lookup a wildcard import can intercept.
             if caller.name == callee_name and caller.func_id != "<module>":
                 return self._resolve_global_call(
-                    caller, caller, callee_name, call_node.lineno
+                    caller, caller, callee_name, (call_node.lineno, call_node.col_offset)
                 )
 
             # Check for nested functions defined directly inside caller
@@ -1231,21 +1255,24 @@ class FunctionIndex:
                 return None, f"ambiguous_candidates:{callee_name}"
             if children:
                 return self._resolve_global_call(
-                    caller, children[0], callee_name, call_node.lineno
+                    caller, children[0], callee_name, (call_node.lineno, call_node.col_offset)
                 )
 
             # Look up in module level functions
             candidates = self.name_to_funcs.get(callee_name, [])
             if len(candidates) == 1:
                 return self._resolve_global_call(
-                    caller, candidates[0], callee_name, call_node.lineno
+                    caller, candidates[0], callee_name, (call_node.lineno, call_node.col_offset)
                 )
             elif len(candidates) > 1:
                 # Disambiguate if one is a sibling in same scope
                 same_scope = [c for c in candidates if c.parent_scope_id == caller.parent_scope_id]
                 if len(same_scope) == 1:
                     return self._resolve_global_call(
-                        caller, same_scope[0], callee_name, call_node.lineno
+                        caller,
+                        same_scope[0],
+                        callee_name,
+                        (call_node.lineno, call_node.col_offset),
                     )
                 return None, f"ambiguous_candidates:{callee_name}"
 
