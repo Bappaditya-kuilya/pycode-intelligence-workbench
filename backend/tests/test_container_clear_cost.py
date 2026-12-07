@@ -145,3 +145,50 @@ def test_clear_on_non_builtin_receiver_stays_unresolved(source):
 
 def test_fallback_cost_model_agrees_with_resolver():
     assert BUILTIN_METHOD_COST_MODEL["clear"] == ComplexityClass.linear()
+
+
+@pytest.mark.parametrize(
+    "rebind",
+    [
+        "match data:\n        case buf:\n            pass",
+        "match data:\n        case [*buf]:\n            pass",
+        "match data:\n        case {**buf}:\n            pass",
+        "match data:\n        case list() as buf:\n            pass",
+        "try:\n        pass\n    except Exception as buf:\n        pass",
+        "from somewhere import buf",
+        "def buf():\n        pass",
+        "f = lambda buf: buf.append(1)",
+    ],
+)
+def test_rebinding_outside_plain_assignment_is_not_treated_as_fixed(rebind):
+    # Each form rebinds (or shadows) `buf`, so the fixed-size proof must not hold
+    analysis = _process(f"def process(data):\n    buf = [1, 2]\n    {rebind}\n    buf.clear()\n")
+    assert analysis["time_complexity"] != "O(1)"
+
+
+def test_match_capture_rebinding_before_clear_is_linear():
+    analysis = _process(
+        """
+        def process(data):
+            buf = [1, 2]
+            match data:
+                case buf:
+                    pass
+            buf.clear()
+        """
+    )
+    assert analysis["time_complexity"] == "O(n)"
+
+
+def test_match_on_other_names_keeps_the_literal_fixed():
+    analysis = _process(
+        """
+        def process(data):
+            buf = [1, 2]
+            match data:
+                case [first, *rest]:
+                    pass
+            buf.clear()
+        """
+    )
+    assert analysis["time_complexity"] == "O(1)"

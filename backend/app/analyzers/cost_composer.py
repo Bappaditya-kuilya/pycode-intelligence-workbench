@@ -79,6 +79,31 @@ def _is_fixed_size_literal(node: Optional[ast.AST]) -> bool:
     return False
 
 
+def _binds_name_without_name_node(node: ast.AST, name: str) -> bool:
+    """Return True when ``node`` binds ``name`` through something other than an ``ast.Name``.
+
+    Covers ``match`` captures (``case name``, ``case [*name]``,
+    ``case {**name}``, ``case P() as name``), ``except ... as name``,
+    imports, nested ``def``/``class`` names and parameters of nested
+    functions or lambdas. Bindings through ``ast.Name`` (assignments,
+    ``for`` and ``with`` targets, walrus, comprehension targets, ``del``)
+    are visible as Name nodes and are checked separately.
+    """
+    if isinstance(node, (getattr(ast, "MatchAs", ()), getattr(ast, "MatchStar", ()))):
+        return node.name == name
+    if isinstance(node, getattr(ast, "MatchMapping", ())):
+        return node.rest == name
+    if isinstance(node, ast.ExceptHandler):
+        return node.name == name
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        return any((alias.asname or alias.name.split(".")[0]) == name for alias in node.names)
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return node.name == name
+    if isinstance(node, ast.arg):
+        return node.arg == name
+    return False
+
+
 def _is_fixed_size_local(scope: Optional[ast.AST], name: str) -> bool:
     """Return True when ``name`` is provably a fixed-size collection in ``scope``.
 
@@ -86,7 +111,8 @@ def _is_fixed_size_local(scope: Optional[ast.AST], name: str) -> bool:
     literal, and every other use must be ``len(name)`` or a non-growing
     method call on it. Any other use (a parameter, an argument, a return
     value, an alias, a subscript store, an augmented assignment, a growing
-    method, a global or nonlocal declaration) leaves the size unproven.
+    method, a global or nonlocal declaration, or a binding that is not a plain
+    assignment, such as a ``match`` capture) leaves the size unproven.
     """
     if scope is None or not name:
         return False
@@ -101,6 +127,8 @@ def _is_fixed_size_local(scope: Optional[ast.AST], name: str) -> bool:
     bound = False
     for node in ast.walk(scope):
         if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return False
+        if _binds_name_without_name_node(node, name):
             return False
         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
             if len(node.targets) != 1 or not _is_fixed_size_literal(node.value):
