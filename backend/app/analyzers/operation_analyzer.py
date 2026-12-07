@@ -12,6 +12,77 @@ from app.analyzers.function_index import (
 Walker = Callable[..., Iterator[ast.AST]]
 
 
+def _merge_type_environments(envs: List[Dict[str, str]]) -> Dict[str, str]:
+    """Merge inferred local types, making disagreements conservative."""
+    if not envs:
+        return {}
+
+    keys = set().union(*(env.keys() for env in envs))
+    merged: Dict[str, str] = {}
+    for key in keys:
+        types = [env.get(key, "unknown") for env in envs]
+        merged[key] = types[0] if all(t == types[0] for t in types) else "unknown"
+    return merged
+
+
+def _constant_iter_size(node: ast.AST, shadowed_names: Set[str]) -> Optional[int]:
+    """Return a proven literal iteration count, or None when unknown."""
+    if isinstance(node, ast.List):
+        if any(isinstance(element, ast.Starred) for element in node.elts):
+            return None
+        return len(node.elts)
+    if isinstance(node, ast.Tuple):
+        if any(isinstance(element, ast.Starred) for element in node.elts):
+            return None
+        return len(node.elts)
+    if isinstance(node, ast.Set):
+        if any(isinstance(element, ast.Starred) for element in node.elts):
+            return None
+        # Repeated literal values can make the runtime set size smaller than
+        # len(node.elts), so only an empty set literal is provably exact here.
+        if not node.elts:
+            return 0
+        return None
+    if isinstance(node, ast.Dict):
+        # None keys represent dictionary unpacking (**mapping).  Those entries
+        # may contribute zero or many runtime keys, so the count is unknown.
+        if any(key is None for key in node.keys):
+            return None
+        return len(node.keys)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+        return len(node.value)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "range":
+        if node.func.id in shadowed_names:
+            return None
+        args = [_constant_int_value(arg) for arg in node.args]
+        if len(node.keywords) != 0 or any(arg is None for arg in args):
+            return None
+        if len(args) == 1:
+            return max(0, len(range(args[0])))
+        if len(args) == 2:
+            return max(0, len(range(args[0], args[1])))
+        if len(args) == 3:
+            step = args[2]
+            if step == 0:
+                return None
+            return max(0, len(range(args[0], args[1], step)))
+    return None
+
+
+def _constant_bool_value(node: Optional[ast.AST]) -> Optional[bool]:
+    """Return a proven boolean condition value, or None when unknown."""
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, bool):
+            return node.value
+        if node.value is None:
+            return False
+        if isinstance(node.value, (int, float, str, bytes)):
+            return bool(node.value)
+    return None
+
+
 class OperationReport:
     def __init__(self):
         self.operations: List[Dict[str, Any]] = []
@@ -154,6 +225,34 @@ def _is_constant_int(node: ast.AST) -> bool:
     by one allocates a fixed number of elements, independent of the input.
     """
     return isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool)
+
+
+def _may_yield_items(node: ast.AST) -> bool:
+    """Return False only when iterating ``node`` provably yields nothing.
+
+    Literals are inspected, including starred unpacking inside them
+    (``[*[]]`` and ``[*(), *""]`` are empty). Any other iterable, such as
+    a name or a call, may yield items.
+    """
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return any(
+            _may_yield_items(elt.value) if isinstance(elt, ast.Starred) else True
+            for elt in node.elts
+        )
+    if isinstance(node, ast.Dict):
+        # A None key is ``**mapping`` unpacking; iterating a dict yields its keys.
+        return any(key is not None or _may_yield_items(value) for key, value in zip(node.keys, node.values))
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+        return len(node.value) > 0
+    return True
+
+
+def _is_nonempty_list_literal(node: ast.AST) -> bool:
+    """Return True when ``node`` is a list literal that is not provably empty.
+
+    ``[0]`` and ``[*items]`` count; ``[]`` and ``[*[]]`` do not.
+    """
+    return isinstance(node, ast.List) and _may_yield_items(node)
 
 
 def _is_nonempty_collection_operand(node: ast.AST) -> bool:
@@ -305,10 +404,88 @@ def _has_dynamic_inner_allocation(elt: ast.AST) -> bool:
     return False
 
 
+def _collect_shadowed_names(scope_node: Optional[ast.AST], statements: List[ast.stmt]) -> Set[str]:
+    """Names that may shadow the built-in range in this lexical scope."""
+    shadowed: Set[str] = set()
+
+    if isinstance(scope_node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+        args = scope_node.args
+        for arg in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
+            shadowed.add(arg.arg)
+        if args.vararg:
+            shadowed.add(args.vararg.arg)
+        if args.kwarg:
+            shadowed.add(args.kwarg.arg)
+
+    def collect_target(target: ast.AST):
+        for node in ast.walk(target):
+            if isinstance(node, ast.Name):
+                shadowed.add(node.id)
+
+    def visit(sequence: List[ast.stmt]):
+        for statement in sequence:
+            if isinstance(statement, ast.Assign):
+                for target in statement.targets:
+                    collect_target(target)
+            elif isinstance(statement, ast.AnnAssign):
+                collect_target(statement.target)
+            elif isinstance(statement, ast.AugAssign):
+                collect_target(statement.target)
+            elif isinstance(statement, ast.NamedExpr):
+                collect_target(statement.target)
+            elif isinstance(statement, ast.For):
+                collect_target(statement.target)
+                visit(statement.body)
+                visit(statement.orelse)
+            elif isinstance(statement, ast.AsyncFor):
+                collect_target(statement.target)
+                visit(statement.body)
+                visit(statement.orelse)
+            elif isinstance(statement, ast.With):
+                for item in statement.items:
+                    if item.optional_vars:
+                        collect_target(item.optional_vars)
+                visit(statement.body)
+            elif isinstance(statement, ast.AsyncWith):
+                for item in statement.items:
+                    if item.optional_vars:
+                        collect_target(item.optional_vars)
+                visit(statement.body)
+            elif isinstance(statement, ast.If):
+                visit(statement.body)
+                visit(statement.orelse)
+            elif isinstance(statement, ast.While):
+                visit(statement.body)
+                visit(statement.orelse)
+            elif isinstance(statement, ast.Try):
+                visit(statement.body)
+                for handler in statement.handlers:
+                    if handler.name:
+                        shadowed.add(handler.name)
+                    visit(handler.body)
+                visit(statement.orelse)
+                visit(statement.finalbody)
+            elif isinstance(statement, ast.Import):
+                for alias in statement.names:
+                    shadowed.add(alias.asname or alias.name.split('.')[0])
+            elif isinstance(statement, ast.ImportFrom):
+                for alias in statement.names:
+                    shadowed.add(alias.asname or alias.name)
+            elif isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                shadowed.add(statement.name)
+
+    visit(statements)
+    return shadowed
+
+
 class OperationAnalyzer:
     """Analyzes built-in operations, container allocations, performance pitfalls, and Python cost model."""
 
-    def analyze(self, tree: ast.AST, eager_annotations: Optional[bool] = None) -> OperationReport:
+    def __init__(self):
+        self._module_shadow_cache: Dict[int, Set[str]] = {}
+        self._scope_shadow_cache: Dict[int, Set[str]] = {}
+
+    def analyze(self, tree: ast.AST, eager_annotations: Optional[bool] = None, module_tree: Optional[ast.Module] = None) -> OperationReport:
         """Report for one lexical execution scope.
 
         ``tree`` is a module (its top-level code) or a function (its own
@@ -326,7 +503,7 @@ class OperationAnalyzer:
         body, kind = _scope_body(tree)
         walk = partial(iter_execution_nodes, scope=kind, eager_annotations=eager_annotations)
         self._inspect_allocations(body, report, walk)
-        self._inspect_calls_and_operations(body, report, walk)
+        self._inspect_calls_and_operations(body, report, walk, tree, module_tree)
         self._record_deferred_callbacks(body, report, kind, eager_annotations)
         return report
 
@@ -396,8 +573,9 @@ class OperationAnalyzer:
         merged = OperationReport()
         rank = {"O(1)": 0, "O(n)": 1, "O(n²)": 2}
         eager = annotations_evaluated_eagerly(tree) if isinstance(tree, ast.Module) else None
+        module_tree = tree if isinstance(tree, ast.Module) else None
         for scope in scopes:
-            part = self.analyze(scope, eager_annotations=eager)
+            part = self.analyze(scope, eager_annotations=eager, module_tree=module_tree)
             merged.operations.extend(part.operations)
             merged.deferred_callbacks.extend(part.deferred_callbacks)
             merged.repeated_callbacks.extend(part.repeated_callbacks)
@@ -466,10 +644,12 @@ class OperationAnalyzer:
                 is_list_mult = False
                 var_operand = "n"
 
-                if isinstance(node.left, ast.List) and isinstance(node.right, (ast.Name, ast.Call)):
+                # Only a non-empty literal grows with the multiplier: [] * n is
+                # always [], while [[]] * n holds n references to one shared list.
+                if _is_nonempty_list_literal(node.left) and isinstance(node.right, (ast.Name, ast.Call)):
                     is_list_mult = True
                     var_operand = ast.unparse(node.right) if hasattr(ast, "unparse") else "n"
-                elif isinstance(node.right, ast.List) and isinstance(node.left, (ast.Name, ast.Call)):
+                elif _is_nonempty_list_literal(node.right) and isinstance(node.left, (ast.Name, ast.Call)):
                     is_list_mult = True
                     var_operand = ast.unparse(node.left) if hasattr(ast, "unparse") else "n"
 
@@ -485,7 +665,7 @@ class OperationAnalyzer:
                         f"List multiplication '[...] * {var_operand}' allocates an array proportional to {var_operand}, requiring O(n) auxiliary space."
                     )
 
-    def _inspect_calls_and_operations(self, body: List[ast.AST], report: OperationReport, walk: Walker = iter_execution_nodes):
+    def _inspect_calls_and_operations(self, body: List[ast.AST], report: OperationReport, walk: Walker = iter_execution_nodes, scope_node: Optional[ast.AST] = None, module_tree: Optional[ast.Module] = None):
         # 1. Identify all nodes located inside loops of this scope
         loop_nodes: Set[int] = set()
         for node in walk(body):
@@ -498,7 +678,7 @@ class OperationAnalyzer:
                         loop_nodes.add(id(descendant))
 
         # 2. Local type inference over this scope's own statements only
-        self._analyze_scope_operations(body, loop_nodes, report, walk)
+        self._analyze_scope_operations(body, loop_nodes, report, walk, scope_node, module_tree)
 
     def _analyze_scope_operations(
         self,
@@ -506,8 +686,22 @@ class OperationAnalyzer:
         loop_nodes: Set[int],
         report: OperationReport,
         walk: Walker = iter_execution_nodes,
+        tree: Optional[ast.AST] = None,
+        module_tree: Optional[ast.Module] = None
     ):
         env: Dict[str, str] = {}
+        scope_key = id(tree) if tree is not None else id(statements)
+        if scope_key in self._scope_shadow_cache:
+            shadowed_names = set(self._scope_shadow_cache[scope_key])
+        else:
+            shadowed_names = _collect_shadowed_names(tree, statements)
+            self._scope_shadow_cache[scope_key] = set(shadowed_names)
+
+        if module_tree is not None:
+            module_key = id(module_tree)
+            if module_key not in self._module_shadow_cache:
+                self._module_shadow_cache[module_key] = _collect_shadowed_names(module_tree, module_tree.body)
+            shadowed_names.update(self._module_shadow_cache[module_key])
 
         def inspect_node_operations(node: ast.AST, env_map: Dict[str, str]):
             # Nested def/class bodies are deferred: only their definition-time
@@ -612,6 +806,11 @@ class OperationAnalyzer:
                                 )
 
         def process_statement(stmt: ast.stmt, current_env: Dict[str, str]):
+            """Process one statement and return (fallthrough outcomes, exit envs).
+
+            Exit environments are used for control-flow-sensitive loop merges.
+            The normal outcome is represented as a mutation of ``current_env``.
+            """
             # Track variable types from assignments
             if isinstance(stmt, ast.AnnAssign):
                 ann_type = LocalTypeInference.infer_annotation_type(stmt.annotation)
@@ -620,15 +819,17 @@ class OperationAnalyzer:
                 if isinstance(stmt.target, ast.Name):
                     current_env[stmt.target.id] = chosen
                 inspect_node_operations(stmt, current_env)
+                return {"normal"}, {}
 
-            elif isinstance(stmt, ast.Assign):
+            if isinstance(stmt, ast.Assign):
                 val_type = LocalTypeInference.infer_expr_type(stmt.value, current_env)
                 for t in stmt.targets:
                     if isinstance(t, ast.Name):
                         current_env[t.id] = val_type
                 inspect_node_operations(stmt, current_env)
+                return {"normal"}, {}
 
-            elif isinstance(stmt, ast.AugAssign):
+            if isinstance(stmt, ast.AugAssign):
                 in_loop = id(stmt) in loop_nodes
                 lineno = getattr(stmt, "lineno", 0)
 
@@ -646,42 +847,193 @@ class OperationAnalyzer:
                             "and copying (O(n²)); consider accumulating parts in a list and using ''.join(...) for linear O(n) performance."
                         )
                 inspect_node_operations(stmt, current_env)
+                return {"normal"}, {}
 
-            elif isinstance(stmt, ast.If):
+            if isinstance(stmt, ast.If):
                 inspect_node_operations(stmt.test, current_env)
-                # Process then and else branches with branching envs
+
                 then_env = current_env.copy()
-                for sub in stmt.body:
-                    process_statement(sub, then_env)
+                then_outcomes, then_exits = process_statements(stmt.body, then_env)
 
                 else_env = current_env.copy()
-                for sub in stmt.orelse:
-                    process_statement(sub, else_env)
+                else_outcomes, else_exits = process_statements(stmt.orelse, else_env)
 
-                # Merge envs conservatively
-                all_keys = set(then_env.keys()) | set(else_env.keys())
-                for k in all_keys:
-                    t1 = then_env.get(k, "unknown")
-                    t2 = else_env.get(k, "unknown")
-                    current_env[k] = t1 if t1 == t2 else "unknown"
+                outcomes = set()
+                exits: Dict[str, Dict[str, str]] = {}
 
-            elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                if "normal" in then_outcomes:
+                    outcomes.add("normal")
+                if "normal" in else_outcomes:
+                    outcomes.add("normal")
+
+                normal_envs = []
+                if "normal" in then_outcomes:
+                    normal_envs.append(then_env)
+                if "normal" in else_outcomes:
+                    normal_envs.append(else_env)
+                if normal_envs:
+                    merged_normal = _merge_type_environments(normal_envs)
+                    current_env.clear()
+                    current_env.update(merged_normal)
+
+                for kind in ("break", "continue", "return"):
+                    kind_envs = []
+                    if kind in then_exits:
+                        kind_envs.append(then_exits[kind])
+                    if kind in else_exits:
+                        kind_envs.append(else_exits[kind])
+                    if kind_envs:
+                        exits[kind] = _merge_type_environments(kind_envs)
+                        outcomes.add(kind)
+                return outcomes, exits
+
+            if isinstance(stmt, (ast.Break, ast.Continue, ast.Return)):
+                inspect_node_operations(stmt, current_env)
+                if isinstance(stmt, ast.Break):
+                    return set(), {"break": current_env.copy()}
+                if isinstance(stmt, ast.Continue):
+                    return set(), {"continue": current_env.copy()}
+                return set(), {"return": current_env.copy()}
+
+            if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                pre_env = current_env.copy()
+
                 if isinstance(stmt, (ast.For, ast.AsyncFor)):
                     inspect_node_operations(stmt.iter, current_env)
-                elif isinstance(stmt, ast.While):
+                    iter_count = _constant_iter_size(stmt.iter, shadowed_names)
+                    body_entry = pre_env.copy()
+                    # Assigning the loop target overwrites the previous local type.
+                    if isinstance(stmt.target, ast.Name):
+                        body_entry[stmt.target.id] = "unknown"
+                    elif isinstance(stmt.target, (ast.Tuple, ast.List)):
+                        for target in ast.walk(stmt.target):
+                            if isinstance(target, ast.Name):
+                                body_entry[target.id] = "unknown"
+                else:
                     inspect_node_operations(stmt.test, current_env)
-                for sub in stmt.body:
-                    process_statement(sub, current_env)
-                for sub in stmt.orelse:
-                    process_statement(sub, current_env)
+                    iter_count = None
+                    body_entry = pre_env.copy()
+                    while_constant = _constant_bool_value(stmt.test)
 
-            else:
-                inspect_node_operations(stmt, current_env)
+                body_env = body_entry.copy()
+                body_outcomes, body_exits = process_statements(stmt.body, body_env)
+
+                break_envs = []
+                if "break" in body_exits:
+                    break_envs.append(body_exits["break"])
+
+                continue_envs = []
+                if "continue" in body_exits:
+                    continue_envs.append(body_exits["continue"])
+
+                normal_loop_envs = []
+                if "normal" in body_outcomes:
+                    normal_loop_envs.append(body_env)
+                normal_loop_envs.extend(continue_envs)
+
+                post_loop_envs = []
+                if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    if iter_count != 0:
+                        # Unknown iteration counts retain the pre-loop path; literals
+                        # with a proven positive count do not.
+                        if iter_count is None:
+                            post_loop_envs.append(pre_env)
+                        post_loop_envs.extend(normal_loop_envs)
+                        post_loop_envs.extend(break_envs)
+                    else:
+                        post_loop_envs.append(pre_env)
+
+                    no_break_envs = []
+                    if iter_count == 0:
+                        no_break_envs.append(pre_env)
+                    elif iter_count is not None:
+                        no_break_envs.extend(normal_loop_envs)
+                    else:
+                        no_break_envs.append(pre_env)
+                        no_break_envs.extend(normal_loop_envs)
+
+                    else_env = _merge_type_environments(no_break_envs) if no_break_envs else pre_env.copy()
+                    else_outcomes, else_exits = process_statements(stmt.orelse, else_env)
+                    if "normal" in else_outcomes:
+                        post_loop_envs.append(else_env)
+
+                else:
+                    if while_constant is False:
+                        post_loop_envs.append(pre_env)
+                        else_env = pre_env.copy()
+                        else_outcomes, else_exits = process_statements(stmt.orelse, else_env)
+                        if "normal" in else_outcomes:
+                            post_loop_envs.append(else_env)
+                    elif while_constant is True:
+                        post_loop_envs.extend(normal_loop_envs)
+                        post_loop_envs.extend(break_envs)
+                        else_env = pre_env.copy()
+                        else_outcomes, else_exits = {"normal"}, {}
+                        # A literal-True while never reaches orelse unless it breaks;
+                        # that path is represented by break_envs above.
+                        if break_envs:
+                            else_outcomes = set()
+                    else:
+                        post_loop_envs.append(pre_env)
+                        post_loop_envs.extend(normal_loop_envs)
+                        post_loop_envs.extend(break_envs)
+                        no_break_envs = [pre_env]
+                        no_break_envs.extend(normal_loop_envs)
+                        else_env = _merge_type_environments(no_break_envs)
+                        else_outcomes, else_exits = process_statements(stmt.orelse, else_env)
+                        if "normal" in else_outcomes:
+                            post_loop_envs.append(else_env)
+
+                if post_loop_envs:
+                    merged_post = _merge_type_environments(post_loop_envs)
+                else:
+                    merged_post = pre_env
+                current_env.clear()
+                current_env.update(merged_post)
+
+                exits = {}
+                if isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    if "return" in body_exits:
+                        exits["return"] = body_exits["return"]
+                    if stmt.orelse and "return" in else_exits:
+                        exits["return"] = else_exits["return"]
+                else:
+                    if "return" in body_exits:
+                        exits["return"] = body_exits["return"]
+                    if 'else_outcomes' in locals() and stmt.orelse and "return" in else_exits:
+                        exits["return"] = else_exits["return"]
+
+                return {"normal"}, exits
+
+            inspect_node_operations(stmt, current_env)
+            return {"normal"}, {}
+
+        def process_statements(statements: List[ast.stmt], current_env: Dict[str, str]):
+            """Process a statement list and collect normal/control-flow exit states."""
+            outcomes = {"normal"}
+            exits: Dict[str, Dict[str, str]] = {}
+
+            for sub in statements:
+                if "normal" not in outcomes:
+                    break
+                sub_outcomes, sub_exits = process_statement(sub, current_env)
+
+                outcomes = set(sub_outcomes)
+                for kind, env in sub_exits.items():
+                    if kind in exits:
+                        exits[kind] = _merge_type_environments([exits[kind], env])
+                    else:
+                        exits[kind] = env.copy()
+                    outcomes.add(kind)
+
+            if "normal" not in outcomes:
+                # There is no fallthrough path after a terminating statement.
+                return outcomes, exits
+            return {"normal"}, exits
 
         for stmt in statements:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                # Body deferred / analysed as its own scope; definition-time
-                # expressions still run here.
+                # Deferred scopes: only definition-time expressions run here.
                 inspect_node_operations(stmt, env)
                 continue
             process_statement(stmt, env)
