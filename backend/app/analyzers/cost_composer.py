@@ -198,11 +198,20 @@ class CostComposer:
 
         # 1. Extract loops specific to this function/scope
         node_to_analyze = func_info.node
-        loops = self.loop_analyzer.analyze(node_to_analyze, skip_nested_functions=True)
+        module_tree = self.index.module_func.node if self.index.module_func is not None else None
+        loops = self.loop_analyzer.analyze(
+            node_to_analyze,
+            skip_nested_functions=True,
+            module_tree=module_tree,
+        )
         cost.loops = loops
 
         # Analyze built-in operations, allocations, and loop-level patterns
-        op_report = self.operation_analyzer.analyze(func_info.node, eager_annotations=self.index.eager_annotations)
+        op_report = self.operation_analyzer.analyze(
+            func_info.node,
+            eager_annotations=self.index.eager_annotations,
+            module_tree=module_tree,
+        )
 
         # Lambdas whose body does real work but is not invoked in a recognised
         # way: their cost is unknown, so report it instead of assuming it.
@@ -298,7 +307,7 @@ class CostComposer:
                             cost.cost_model_complete = False
                             cost.analysis_complete = False
                             cost.analysis_status = "PARTIAL"
-                            cost.limitations.append("Asynchronous comprehension iteration over dynamic streams cannot be bounded statically.")
+                            cost.limitations.append("Asynchronous iteration over dynamic streams cannot be bounded statically.")
                             cost.detected_patterns.append(
                                 f"Async comprehension on line {site.lineno} invokes helper '{site.callee_name}' ({c_cost.big_o})"
                             )
@@ -621,10 +630,11 @@ class CostComposer:
 
         # 2. Check local work performed across functions in the cycle
         max_local_work = ComplexityClass.constant()
+        module_tree = self.index.module_func.node if self.index.module_func is not None else None
         for fid in scc:
             finfo = self.index.functions.get(fid)
             if finfo and isinstance(finfo.node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                loops = self.loop_analyzer.analyze(finfo.node, skip_nested_functions=True)
+                loops = self.loop_analyzer.analyze(finfo.node, skip_nested_functions=True, module_tree=module_tree)
                 for loop in loops:
                     tree_c = loop.compute_tree_complexity()
                     max_local_work = ComplexityClass.dominant_of(max_local_work, tree_c)
@@ -771,14 +781,11 @@ class CostComposer:
                         elif c_cost > ComplexityClass.constant():
                             loop_depth = max(1, site.loop_depth)
                             multiplier = ComplexityClass.polynomial(float(loop_depth))
-
-                            # Handle independent input sizes e.g. caller(n, items) calling helper(items)
                             is_independent = any(ac.get("category") == "INDEPENDENT_INPUT_SIZE" for ac in site.arg_classifications)
                             if is_independent and c_cost.category == "linear":
                                 scaled_cost = ComplexityClass.multi_variable("n*m")
                             else:
                                 scaled_cost = ComplexityClass.multiply(multiplier, c_cost)
-
                             max_combined = ComplexityClass.dominant_of(max_combined, scaled_cost)
                             cost.detected_patterns.append(
                                 f"Loop on line {site.lineno} invokes helper '{site.callee_name}' ({c_cost.big_o})"
