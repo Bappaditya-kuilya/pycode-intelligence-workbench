@@ -17,7 +17,7 @@ from app.analyzers.loop_analyzer import LoopAnalyzer
 def _source(iterable: str) -> str:
     return textwrap.dedent(
         f"""
-        def process(n, k, arr):
+        def process(n, m, k, arr):
             total = 0
             for i in {iterable}:
                 total += i
@@ -132,3 +132,43 @@ def test_nested_countdown_from_zero_adds_nothing():
                 pass
     """
     assert _time(source) == "O(n)"
+
+
+@pytest.mark.parametrize("iterable, symbol", [("range(m, n, k)", "m+n"), ("range(n, m, k)", "n+m")])
+def test_two_symbolic_ends_with_unknown_step_sign_bound_by_both(iterable, symbol):
+    # A negative k makes range(m, n, k) run about m times, a positive one about n times
+    loop = _loop(iterable)
+    assert loop.bound_symbol == symbol
+    assert _time(_source(iterable)) == f"O({symbol})"
+
+
+def test_two_ends_on_the_same_symbol_stay_linear():
+    loop = _loop("range(n - 1, n + 5, k)")
+    assert loop.bound_symbol == "n"
+    assert loop.complexity_class == "O(n)"
+
+
+def test_symbolic_step_on_outer_variable_keeps_the_nest_quadratic():
+    source = """
+    def process(n):
+        for i in range(2, n):
+            for j in range(i * i, n + 1, i):
+                pass
+    """
+    assert _time(source) == "O(n²)"
+
+
+@pytest.mark.parametrize("iterable", ["range(3.0)", "range(0, n, 1.5)", "range(-2.0, n)", "range(0, 'n')"])
+def test_non_integer_literal_arguments_are_unknown(iterable):
+    # range() raises TypeError for these, so no iteration count applies
+    loop = _loop(iterable)
+    assert loop.bound_symbol == "unknown"
+    assert "non-integer" in loop.reasoning
+
+
+@pytest.mark.parametrize("iterable", ["range(stop=5)", "range(0, stop=n)", "range(n, step=-1)"])
+def test_keyword_arguments_are_unknown(iterable):
+    # range() takes no keyword arguments
+    loop = _loop(iterable)
+    assert loop.bound_symbol == "unknown"
+    assert loop.complexity_class == "Unknown"

@@ -283,7 +283,7 @@ class LoopAnalyzer:
                 func_name = iter_node.func.id
 
             if func_name == "range" and func_name not in self._shadowed_names:
-                bound = self._range_count_bound(iter_node.args, iterable_str)
+                bound = self._range_count_bound(iter_node.args, iter_node.keywords, iterable_str)
                 if isinstance(bound, tuple):
                     return bound
                 # From here on, `bound_arg` is the argument whose size bounds the iteration count
@@ -347,11 +347,18 @@ class LoopAnalyzer:
             if inner is None:
                 return None
             return -inner if isinstance(node.op, ast.USub) else inner
-        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        if isinstance(node, ast.Constant) and isinstance(node.value, int):
             return int(node.value)
         return None
 
-    def _range_count_bound(self, args: List[ast.expr], iterable_str: str):
+    @staticmethod
+    def _non_int_literal(node: ast.AST) -> bool:
+        """True for a literal that range() rejects with TypeError, such as ``3.0``, ``-1.5`` or ``"3"``."""
+        while isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            node = node.operand
+        return isinstance(node, ast.Constant) and not isinstance(node.value, int)
+
+    def _range_count_bound(self, args: List[ast.expr], keywords: List[ast.keyword], iterable_str: str):
         """Relate ``range(start, stop, step)`` to its iteration count.
 
         Returns either a finished ``_inspect_for_iterable`` result (a fixed
@@ -360,11 +367,20 @@ class LoopAnalyzer:
         ``start`` for a descending one. Symbolic endpoints are assumed to be
         non-negative, as elsewhere in the analyzer.
         """
-        if len(args) not in (1, 2, 3) or any(isinstance(a, ast.Starred) for a in args):
+        if keywords or len(args) not in (1, 2, 3) or any(isinstance(a, ast.Starred) for a in args):
             return (
                 "unknown",
                 "Unknown",
                 f"Cannot read the start, stop and step of '{iterable_str}' statically.",
+                iterable_str,
+                False,
+                1.0,
+            )
+        if any(self._non_int_literal(a) for a in args):
+            return (
+                "unknown",
+                "Unknown",
+                f"'{iterable_str}' has a non-integer argument, which raises TypeError at runtime.",
                 iterable_str,
                 False,
                 1.0,
@@ -410,8 +426,14 @@ class LoopAnalyzer:
                 return fixed(max(0, -(-start_v // -step_v)), "Fixed range of at most {count} iterations (descending).")
             return start
 
-        # Unknown step sign: the symbolic endpoint bounds the count either way
-        return stop if stop_v is None else start
+        # Unknown step sign: the count is at most |stop - start|
+        if stop_v is not None:
+            return start
+        if start_v is not None or self._extract_symbol(start) == self._extract_symbol(stop):
+            return stop
+        # Both ends symbolic: either one may bound the count (range(m, n, k) runs
+        # about m times for a negative k), so bound it by their sum.
+        return ast.BinOp(left=start, op=ast.Add(), right=stop)
 
     def _check_outer_var_dependence(self, node: ast.AST, outer_vars: List[str]) -> Tuple[Optional[str], float]:
         """Detects if a loop bound depends on an outer loop variable, and at what polynomial power."""
