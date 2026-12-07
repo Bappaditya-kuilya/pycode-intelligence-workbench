@@ -863,9 +863,21 @@ class CFGBuilder:
             return None
         return join_block
 
-    def _inspect_statement_expressions(self, stmt: ast.stmt):
+    @staticmethod
+    def _iter_expr_nodes(node: ast.AST):
+        """Yield AST nodes within the current scope, skipping nested def/class/lambda bodies."""
+        stack = [node]
+        while stack:
+            curr = stack.pop()
+            if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            yield curr
+            stack.extend(ast.iter_child_nodes(curr))
+
+    def _inspect_statement_expressions(self, stmt: ast.stmt, skip_nested_scopes: bool = False):
         """Scans for embedded comprehensions, chained comparisons, or yields within non-branching statements."""
-        for node in ast.walk(stmt):
+        nodes = self._iter_expr_nodes(stmt) if skip_nested_scopes else ast.walk(stmt)
+        for node in nodes:
             if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
                 self._add_limitation("Comprehension loops and filters are summarized at basic-block level")
                 self._record_decision("comprehension_for", len(node.generators))
@@ -1190,12 +1202,11 @@ class CFGBuilder:
 
     @staticmethod
     def _boolop_contains_chained_compare(node: ast.AST) -> bool:
-        """Return whether a BoolOp directly contains at least one chained Compare leaf."""
-        if isinstance(node, ast.Compare):
-            return len(node.ops) > 1
-        if isinstance(node, ast.BoolOp):
-            return any(CFGBuilder._boolop_contains_chained_compare(v) for v in node.values)
-        return False
+        """Return whether an expression contains any chained Compare node within the current scope."""
+        return any(
+            isinstance(curr, ast.Compare) and len(curr.ops) > 1
+            for curr in CFGBuilder._iter_expr_nodes(node)
+        )
 
     def _build_boolean_expr(
         self,
@@ -1246,8 +1257,8 @@ class CFGBuilder:
                 )
             if decompose_chained_compares:
                 leaf_copy = copy.deepcopy(expr)
-                self._inspect_statement_expressions(ast.Expr(value=leaf_copy))
-                if self._contains_branch(leaf_copy):
+                self._inspect_statement_expressions(ast.Expr(value=leaf_copy), skip_nested_scopes=True)
+                if any(isinstance(child, (ast.BoolOp, ast.IfExp)) for child in self._iter_expr_nodes(leaf_copy)):
                     self._add_limitation(
                         "Embedded branching expressions inside boolean operands are summarized at basic-block level"
                     )
@@ -1321,6 +1332,11 @@ class CFGBuilder:
             loop_header_id = entry_test.block_id
         else:
             assert header_block is not None
+            if is_while and self._boolop_contains_chained_compare(stmt.test):
+                self._inspect_statement_expressions(
+                    ast.Expr(value=copy.deepcopy(stmt.test)),
+                    skip_nested_scopes=True,
+                )
             self._add_edge(header_block.block_id, body_start.block_id, edge_type="loop_body", label="Loop")
             self._add_edge(header_block.block_id, exit_target_id, edge_type="loop_exit", label="Exit")
             loop_header_id = header_block.block_id

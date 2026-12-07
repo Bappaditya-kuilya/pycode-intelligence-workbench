@@ -1059,6 +1059,142 @@ def assert_and_match_untouched(flag, a, b, c, val):
 
         assert ast.dump(tree) == before_dump
 
+    def test_boolop_isolated_not_chained_comparison_is_partial(self):
+        code = """
+def check(flag, a, b, c):
+    if flag and not (a < b < c):
+        process()
+"""
+        tree = ast.parse(code)
+        before_dump = ast.dump(tree)
+        cfg = CFGBuilder.build_all(tree)["check@2"]
+
+        assert cfg.cyclomatic_status == "PARTIAL"
+        assert "Chained comparison short-circuiting is summarized at basic-block level" in cfg.limitations
+        assert cfg.decision_points == {"if": 1, "and": 1, "chained_comparison": 1}
+        assert cfg.decision_cyclomatic == 4
+        assert cfg.graph_cyclomatic == 3
+        assert cfg.cyclomatic_discrepancy == 1
+
+        flag_block = next(n for n in cfg.nodes.values() if n.label == "test flag")
+        not_block = next(n for n in cfg.nodes.values() if n.label == "test not a < b < c")
+        assert any(
+            e.source == flag_block.block_id and e.target == not_block.block_id and e.edge_type == "branch_true"
+            for e in cfg.edges
+        )
+        assert not any(n.label in ("test a < b", "test b < c") for n in cfg.nodes.values())
+        assert ast.dump(tree) == before_dump
+
+    def test_boolop_wrapped_nested_chained_comparisons_are_partial(self):
+        code = """
+def call_wrapped(flag, a, b, c):
+    if flag and fn(a < b < c):
+        process()
+
+def eq_wrapped(flag, a, b, c):
+    if flag and ((a < b < c) == True):
+        process()
+
+def ifexp_wrapped(flag, cond, a, b, c):
+    if flag and (a < b < c if cond else False):
+        process()
+
+def nested_bool_inside_not(flag, x, a, b, c):
+    if flag and not (x or a < b < c):
+        process()
+
+def while_and_not_chain(flag, a, b, c):
+    while flag and not (a < b < c):
+        process()
+
+def while_not_chain(a, b, c):
+    while not (a < b < c):
+        process()
+
+def ordinary_single_compare_boolop(flag, a, b):
+    if flag and a < b:
+        process()
+
+def lambda_with_chain_and_sibling(a, b, c):
+    if (a < b < c) and fn(lambda x: 0 < x < 10):
+        process()
+    return 0
+
+def flag_and_lambda_with_chain(flag):
+    if flag and fn(lambda x: 0 < x < 10):
+        process()
+    return 0
+
+def lambda_with_branch_and_chain_sibling(a, b, c, cond, flag):
+    if (a < b < c) and fn(lambda x: x if cond else 0, lambda y: y and flag):
+        process()
+    return 0
+"""
+        tree = ast.parse(code)
+        before_dump = ast.dump(tree)
+        cfgs = CFGBuilder.build_all(tree)
+
+        call_cfg = cfgs["call_wrapped@2"]
+        assert call_cfg.cyclomatic_status == "PARTIAL"
+        assert "Chained comparison short-circuiting is summarized at basic-block level" in call_cfg.limitations
+        assert call_cfg.decision_points == {"if": 1, "and": 1, "chained_comparison": 1}
+
+        eq_cfg = cfgs["eq_wrapped@6"]
+        assert eq_cfg.cyclomatic_status == "PARTIAL"
+        assert "Chained comparison short-circuiting is summarized at basic-block level" in eq_cfg.limitations
+        assert eq_cfg.decision_points == {"if": 1, "and": 1, "chained_comparison": 1}
+
+        ifexp_cfg = cfgs["ifexp_wrapped@10"]
+        assert ifexp_cfg.cyclomatic_status == "PARTIAL"
+        assert "Chained comparison short-circuiting is summarized at basic-block level" in ifexp_cfg.limitations
+        assert (
+            "Embedded branching expressions inside boolean operands are summarized at basic-block level"
+            in ifexp_cfg.limitations
+        )
+
+        not_bool_cfg = cfgs["nested_bool_inside_not@14"]
+        assert not_bool_cfg.cyclomatic_status == "PARTIAL"
+        assert "Chained comparison short-circuiting is summarized at basic-block level" in not_bool_cfg.limitations
+
+        w_and_not = cfgs["while_and_not_chain@18"]
+        assert w_and_not.cyclomatic_status == "PARTIAL"
+        assert "Chained comparison short-circuiting is summarized at basic-block level" in w_and_not.limitations
+        assert w_and_not.decision_points == {"while": 1, "and": 1, "chained_comparison": 1}
+        assert w_and_not.decision_cyclomatic == 4
+        assert w_and_not.graph_cyclomatic == 3
+
+        w_not = cfgs["while_not_chain@22"]
+        assert w_not.cyclomatic_status == "PARTIAL"
+        assert "Chained comparison short-circuiting is summarized at basic-block level" in w_not.limitations
+        assert w_not.decision_points == {"while": 1, "chained_comparison": 1}
+
+        ord_single = cfgs["ordinary_single_compare_boolop@26"]
+        assert ord_single.cyclomatic_status == "COMPLETE"
+        assert ord_single.limitations == []
+        assert ord_single.decision_points == {"if": 1, "and": 1}
+
+        lam_sib = cfgs["lambda_with_chain_and_sibling@30"]
+        assert lam_sib.cyclomatic_status == "COMPLETE"
+        assert lam_sib.limitations == []
+        assert lam_sib.decision_points == {"if": 1, "and": 1, "chained_comparison": 1}
+        assert lam_sib.cyclomatic_complexity == 4
+        assert lam_sib.cyclomatic_discrepancy == 0
+
+        lam_only = cfgs["flag_and_lambda_with_chain@35"]
+        assert lam_only.cyclomatic_status == "COMPLETE"
+        assert lam_only.limitations == []
+        assert lam_only.decision_points == {"if": 1, "and": 1}
+        assert lam_only.cyclomatic_complexity == 3
+
+        lam_branch = cfgs["lambda_with_branch_and_chain_sibling@40"]
+        assert lam_branch.cyclomatic_status == "COMPLETE"
+        assert lam_branch.limitations == []
+        assert lam_branch.decision_points == {"if": 1, "and": 1, "chained_comparison": 1}
+        assert lam_branch.cyclomatic_complexity == 4
+        assert lam_branch.cyclomatic_discrepancy == 0
+
+        assert ast.dump(tree) == before_dump
+
     def test_boolean_op_in_assignment(self):
         code = """
 def assign_bool(a, b):
