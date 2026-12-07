@@ -273,8 +273,13 @@ def _iter_alias_names(node: ast.AST, alias: ast.alias) -> Iterator[str]:
     ``import a.b.c`` binds only the top-level package name ``a``, because the
     dotted path is reached through attributes of that one name. ``import
     a.b as x`` and every ``from`` form bind the alias, or the imported name
-    when no alias is given. ``from m import *`` binds names that are known
-    only at run time, so it binds nothing statically.
+    when no alias is given.
+
+    ``from m import *`` binds names that are known only at run time, so no
+    lexical name is extracted for it - inventing one would be a guess. The
+    uncertainty it creates is modelled separately, against the global
+    functions it may replace; see
+    ``FunctionIndex._collect_wildcard_uncertain_globals``.
     """
     if alias.asname:
         yield alias.asname
@@ -508,6 +513,10 @@ class FunctionIndex:
         self.name_origins: Dict[str, Set[str]] = {}
         # Class short name -> __init_subclass__ hooks defined on that class.
         self.init_subclass_hooks: Dict[str, List[FunctionInfo]] = {}
+        # Indexed global function name -> the first line from which a
+        # module-level ``from ... import *`` may have replaced that binding.
+        # An entry means a rebinding is *possible*, never that one happened.
+        self.wildcard_uncertain_globals: Dict[str, int] = {}
         # Qualified origins the source rebinds through attribute assignment,
         # deletion or setattr() (e.g. ``dataclasses.dataclass = custom``).
         # The origin and everything under it is no longer trusted.
@@ -594,6 +603,10 @@ class FunctionIndex:
                 continue
             self.name_to_funcs.setdefault(func_info.name, []).append(func_info)
 
+        # 4b. A module-level wildcard import can replace an indexed global
+        #     function with an object that is unknown statically.
+        self.wildcard_uncertain_globals = self._collect_wildcard_uncertain_globals(tree)
+
         # 5. Detect local variables and shadowed function names
         self._detect_locals_and_shadowing()
 
@@ -640,6 +653,57 @@ class FunctionIndex:
             elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
                 bind(node.name, _SOURCE_BINDING)
         return origins
+
+    def _collect_wildcard_uncertain_globals(self, tree: ast.Module) -> Dict[str, int]:
+        """Indexed global functions a ``from ... import *`` may have replaced.
+
+        A wildcard import binds whatever names the imported module exports,
+        which static analysis cannot know without importing it. Rather than
+        invent those names, the uncertainty is recorded against the global
+        functions already indexed: each entry maps a name to the first line
+        from which its module binding is no longer certain.
+
+        An unconditional top-level ``def`` re-establishes certainty, because
+        the module rebinds the name itself when execution reaches it. A
+        definition inside an ``if``/``try``/loop suite does not: whether it
+        runs at all depends on control flow.
+
+        Methods and nested functions are left out. They are bound in a class
+        or function namespace, which a module-level wildcard import cannot
+        reach.
+
+        A wildcard import is just the binding node whose bound names cannot be
+        read, so the imports are found with the same ``iter_binding_nodes``
+        traversal the rest of the binding analysis uses: it stays inside the
+        module scope, covering the compound suites that run there and skipping
+        the ``def`` and ``class`` bodies - and Python allows ``import *`` at
+        module level only.
+        """
+        wildcard_lines = sorted(
+            node.lineno
+            for node in iter_binding_nodes(
+                tree.body, eager_annotations=self.eager_annotations
+            )
+            if isinstance(node, ast.ImportFrom)
+            and any(alias.name == "*" for alias in node.names)
+        )
+        if not wildcard_lines:
+            return {}
+
+        uncertain: Dict[str, int] = {}
+        for name, funcs in self.name_to_funcs.items():
+            module_defs = [f for f in funcs if f.parent_scope_id == "<module>"]
+            if not module_defs:
+                continue
+            # Line 0 stands for "no unconditional definition at all", so every
+            # wildcard import counts as later than it.
+            certain_from = max(
+                (f.lineno for f in module_defs if not f.is_conditional), default=0
+            )
+            exposed = [line for line in wildcard_lines if line > certain_from]
+            if exposed:
+                uncertain[name] = exposed[0]
+        return uncertain
 
     def _collect_reassigned_origins(self, tree: ast.AST) -> Set[str]:
         """Origins rebound by the source through a module attribute.
@@ -1035,6 +1099,35 @@ class FunctionIndex:
         """Names ``node`` binds in the scope containing it (see ``bound_names``)."""
         return bound_names(node)
 
+    def _resolve_global_call(
+        self,
+        caller: FunctionInfo,
+        candidate: FunctionInfo,
+        name: str,
+        call_lineno: int,
+    ) -> Tuple[Optional[FunctionInfo], Optional[str]]:
+        """``candidate`` as the call target, unless a wildcard import may have replaced it.
+
+        Only a module-level binding is at risk: a nested function is bound in
+        its enclosing function's scope and a method in its class namespace, so
+        both resolve unchanged whatever the module imports.
+
+        The uncertainty starts where the wildcard import executes. Module-level
+        code runs in source order, so a module-level call written before that
+        line still reaches the indexed function. A function body carries one
+        static resolution for every invocation, and it runs after module
+        initialisation, so the import has executed by the time it is called.
+        """
+        uncertain_from = self.wildcard_uncertain_globals.get(name)
+        if uncertain_from is None or candidate.parent_scope_id != "<module>":
+            return candidate, None
+        if caller.func_id == "<module>" and call_lineno < uncertain_from:
+            return candidate, None
+        # A possible rebinding, not a proven one: the name may still denote
+        # ``candidate`` at run time, which is why this is reported as ambiguous
+        # rather than as a shadowed name.
+        return None, f"ambiguous_wildcard_import:{name}"
+
     def resolve_call(
         self, caller_id: str, call_node: ast.Call
     ) -> Tuple[Optional[FunctionInfo], Optional[str]]:
@@ -1051,9 +1144,13 @@ class FunctionIndex:
             if callee_name in caller.shadowed_names:
                 return None, f"shadowed_name:{callee_name}"
 
-            # Check for direct self recursion
+            # Check for direct self recursion. The recursive call reads the
+            # name again at call time, so for a module-level function that is
+            # the same global lookup a wildcard import can intercept.
             if caller.name == callee_name and caller.func_id != "<module>":
-                return caller, None
+                return self._resolve_global_call(
+                    caller, caller, callee_name, call_node.lineno
+                )
 
             # Check for nested functions defined directly inside caller
             # (including inside its if/loop/with/try/match suites)
@@ -1066,17 +1163,23 @@ class FunctionIndex:
                 # one is bound depends on runtime control flow.
                 return None, f"ambiguous_candidates:{callee_name}"
             if children:
-                return children[0], None
+                return self._resolve_global_call(
+                    caller, children[0], callee_name, call_node.lineno
+                )
 
             # Look up in module level functions
             candidates = self.name_to_funcs.get(callee_name, [])
             if len(candidates) == 1:
-                return candidates[0], None
+                return self._resolve_global_call(
+                    caller, candidates[0], callee_name, call_node.lineno
+                )
             elif len(candidates) > 1:
                 # Disambiguate if one is a sibling in same scope
                 same_scope = [c for c in candidates if c.parent_scope_id == caller.parent_scope_id]
                 if len(same_scope) == 1:
-                    return same_scope[0], None
+                    return self._resolve_global_call(
+                        caller, same_scope[0], callee_name, call_node.lineno
+                    )
                 return None, f"ambiguous_candidates:{callee_name}"
 
             # Known Python built-ins

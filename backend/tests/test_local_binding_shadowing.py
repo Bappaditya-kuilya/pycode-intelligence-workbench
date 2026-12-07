@@ -11,6 +11,11 @@ aliases, nested/list/starred destructuring -- was invisible, so
 
 The issue reproduction linked ``run()`` to the module-level ``transform()``
 even though ``with manager as transform`` binds ``transform`` locally.
+
+The review of the first fix found the complementary gap: a module-level
+``from module import *`` may bind a name over an already indexed global
+function, and ignoring the import let ``resolve_call()`` keep linking the
+earlier definition. The last section covers that model.
 """
 
 import ast
@@ -375,8 +380,8 @@ NON_SHADOWING_CASES = [
             case _:
                 return transform(values)
     """),
-    ("star_import", "def run(values):", """
-        from helpers import *
+    ("named_import_of_another_name", "def run(values):", """
+        from helpers import normalise
         return transform(values)
     """),
     ("dotted_import_submodule_name", "def run(values):", """
@@ -978,3 +983,447 @@ def test_analyze_endpoint_reports_the_shadowed_call(client):
         if site["is_resolved"]
     }
     assert "transform" not in resolved_targets
+
+
+# ------------------------------------------------------------------------------
+# Module-level wildcard imports (review follow-up)
+# ------------------------------------------------------------------------------
+#
+# ``from module import *`` binds names that are only known at run time, so an
+# indexed global function of the same name may have been replaced by the time a
+# call runs. The analyser cannot know whether it was, so the call is reported
+# ambiguous instead of being linked to the earlier definition. Nothing is
+# invented: no lexical binding is recorded for the import, and nested
+# functions, methods and definitions written after the import are unaffected.
+
+WILDCARD_REPRODUCTION = """\
+def transform(values):
+    return len(values)
+
+from external_module import *
+
+def run(values):
+    return transform(values)
+"""
+
+WILDCARD_REASON = "ambiguous_wildcard_import:transform"
+
+
+# A module-level ``transform``, then the import form under test, then a ``run``
+# that calls ``transform``.
+WILDCARD_TEMPLATE = """\
+def transform(values):
+    return len(values)
+
+{imports}
+
+def run(values):
+    return transform(values)
+"""
+
+
+def _wildcard_source(imports: str) -> str:
+    return WILDCARD_TEMPLATE.format(imports=textwrap.dedent(imports).strip("\n"))
+
+
+# Module-level positions where ``import *`` is legal, so each of these may have
+# rebound ``transform`` before ``run`` is ever called.
+WILDCARD_UNCERTAIN_FORMS = [
+    ("plain", "from external_module import *"),
+    ("relative_package", "from . import *"),
+    ("relative_submodule", "from .external_module import *"),
+    ("relative_parent", "from ...external_module import *"),
+    ("multiple_wildcards", """
+        from first_module import *
+        from second_module import *
+    """),
+    ("beside_an_explicit_named_import", """
+        from external_module import *
+        from other_module import normalise
+    """),
+    ("conditional_if", """
+        if enabled:
+            from external_module import *
+    """),
+    ("conditional_else", """
+        if enabled:
+            pass
+        else:
+            from external_module import *
+    """),
+    ("try_suite", """
+        try:
+            from external_module import *
+        except ImportError:
+            pass
+    """),
+    ("except_suite", """
+        try:
+            pass
+        except ImportError:
+            from external_module import *
+    """),
+    ("finally_suite", """
+        try:
+            pass
+        finally:
+            from external_module import *
+    """),
+    ("with_suite", """
+        with context():
+            from external_module import *
+    """),
+    ("for_suite", """
+        for name in names:
+            from external_module import *
+    """),
+    ("while_suite", """
+        while pending:
+            from external_module import *
+    """),
+    ("match_suite", """
+        match mode:
+            case _:
+                from external_module import *
+    """),
+]
+
+
+@pytest.mark.parametrize(
+    "imports",
+    [case[1] for case in WILDCARD_UNCERTAIN_FORMS],
+    ids=[case[0] for case in WILDCARD_UNCERTAIN_FORMS],
+)
+def test_wildcard_import_after_a_definition_leaves_the_call_unresolved(imports):
+    """Every module-level position a wildcard import may occupy blocks resolution."""
+    source = _wildcard_source(imports)
+    compile(source, "<wildcard-case>", "exec")  # the case must be real Python
+
+    index, graph = _build(source)
+    run = _by_qualname(index, "run")
+    transform = _by_qualname(index, "transform")
+
+    assert transform.func_id not in graph.adj_list[run.func_id]
+    sites = _sites(run, "transform")
+    assert sites, "expected the call to be recorded"
+    for site in sites:
+        assert site.is_resolved is False
+        assert site.callee_id is None
+        assert site.unresolved_reason == WILDCARD_REASON
+
+
+# Sources where the module binding is still certain, so resolution must survive.
+WILDCARD_SAFE_SOURCES = [
+    ("definition_after_the_wildcard_import", """
+        from external_module import *
+
+        def transform(values):
+            return len(values)
+
+        def run(values):
+            return transform(values)
+    """),
+    ("definition_after_several_wildcard_imports", """
+        from first_module import *
+        from second_module import *
+
+        def transform(values):
+            return len(values)
+
+        def run(values):
+            return transform(values)
+    """),
+    ("definition_after_a_conditional_wildcard_import", """
+        if enabled:
+            from external_module import *
+
+        def transform(values):
+            return len(values)
+
+        def run(values):
+            return transform(values)
+    """),
+    ("explicit_named_import_without_a_wildcard", """
+        def transform(values):
+            return len(values)
+
+        from external_module import normalise
+
+        def run(values):
+            return transform(values)
+    """),
+    ("dotted_import_without_a_wildcard", """
+        def transform(values):
+            return len(values)
+
+        import external_module.transform
+
+        def run(values):
+            return transform(values)
+    """),
+]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [case[1] for case in WILDCARD_SAFE_SOURCES],
+    ids=[case[0] for case in WILDCARD_SAFE_SOURCES],
+)
+def test_certain_module_binding_still_resolves(source):
+    """An unconditional ``def`` after the import rebinds the name itself."""
+    source = textwrap.dedent(source).strip("\n") + "\n"
+    compile(source, "<wildcard-case>", "exec")
+
+    index, graph = _build(source)
+    run = _by_qualname(index, "run")
+    transform = _by_qualname(index, "transform")
+
+    assert transform.func_id in graph.adj_list[run.func_id]
+    sites = _sites(run, "transform")
+    assert sites
+    for site in sites:
+        assert site.is_resolved is True
+        assert site.callee_id == transform.func_id
+    assert graph.unresolved_calls == []
+
+
+def test_a_wildcard_import_after_the_definition_makes_the_name_uncertain_again():
+    """Certainty is re-established by a later ``def``, and lost again after it."""
+    index, graph = _build("""\
+from first_module import *
+
+def transform(values):
+    return len(values)
+
+from second_module import *
+
+def run(values):
+    return transform(values)
+""")
+    run = _by_qualname(index, "run")
+    transform = _by_qualname(index, "transform")
+
+    # The uncertainty starts at the wildcard import that follows the def.
+    assert index.wildcard_uncertain_globals == {"transform": 6}
+    assert transform.func_id not in graph.adj_list[run.func_id]
+    assert [s.unresolved_reason for s in _sites(run, "transform")] == [WILDCARD_REASON]
+
+
+def test_conditional_definition_after_a_wildcard_import_stays_uncertain():
+    """A ``def`` that may not run cannot re-establish the module binding."""
+    index, graph = _build("""
+        from external_module import *
+
+        if flag:
+            def transform(values):
+                return len(values)
+
+        def run(values):
+            return transform(values)
+    """)
+    run = _by_qualname(index, "run")
+    transform = _by_qualname(index, "transform")
+
+    assert transform.is_conditional is True
+    assert transform.func_id not in graph.adj_list[run.func_id]
+    assert [s.unresolved_reason for s in _sites(run, "transform")] == [WILDCARD_REASON]
+
+
+def test_module_level_calls_are_resolved_by_their_position():
+    """Module code runs in order: only the call after the import is uncertain."""
+    index, graph = _build("""\
+def transform(values):
+    return len(values)
+
+transform([1])
+
+from external_module import *
+
+transform([2])
+""")
+    module = index.functions["<module>"]
+    transform = _by_qualname(index, "transform")
+
+    before, after = sorted(_sites(module, "transform"), key=lambda s: s.lineno)
+    assert (before.lineno, before.is_resolved, before.callee_id) == (
+        4, True, transform.func_id,
+    )
+    assert (after.lineno, after.is_resolved, after.unresolved_reason) == (
+        8, False, WILDCARD_REASON,
+    )
+
+
+def test_nested_function_binding_is_not_suppressed_by_a_wildcard_import():
+    """A nested ``def`` is bound in its own scope, out of the import's reach."""
+    index, graph = _build("""
+        from external_module import *
+
+        def run(values):
+            def transform(items):
+                return len(items)
+
+            return transform(values)
+    """)
+    run = _by_qualname(index, "run")
+    nested = _by_qualname(index, "run.transform")
+
+    assert index.wildcard_uncertain_globals == {}
+    assert nested.func_id in graph.adj_list[run.func_id]
+    assert [s.callee_id for s in _sites(run, "transform")] == [nested.func_id]
+    assert graph.unresolved_calls == []
+
+
+def test_method_resolution_is_not_suppressed_by_a_wildcard_import():
+    """A method is bound in its class namespace, out of the import's reach."""
+    index, graph = _build("""
+        from external_module import *
+
+        class Holder:
+            def transform(self, values):
+                return len(values)
+
+            def run(self, values):
+                return self.transform(values)
+    """)
+    run = _by_qualname(index, "Holder.run")
+    method = _by_qualname(index, "Holder.transform")
+
+    assert index.wildcard_uncertain_globals == {}
+    assert method.func_id in graph.adj_list[run.func_id]
+    assert graph.unresolved_calls == []
+
+
+def test_recursion_after_a_wildcard_import_is_not_confidently_resolved():
+    """A recursive call re-reads the global name, so the import reaches it too."""
+    index, graph = _build("""\
+def countdown(n):
+    if n <= 0:
+        return 0
+
+    return countdown(n - 1)
+
+from external_module import *
+""")
+    countdown = _by_qualname(index, "countdown")
+
+    assert index.wildcard_uncertain_globals == {"countdown": 7}
+    assert countdown.func_id not in graph.adj_list[countdown.func_id]
+    assert countdown.is_recursive is False
+    assert graph.recursion_components == []
+    assert [s.unresolved_reason for s in _sites(countdown, "countdown")] == [
+        "ambiguous_wildcard_import:countdown"
+    ]
+
+
+def test_recursion_is_unaffected_when_the_definition_follows_the_import():
+    """The ``def`` rebinds the name after the import, so recursion is certain."""
+    index, graph = _build("""
+        from external_module import *
+
+        def countdown(n):
+            if n <= 0:
+                return 0
+
+            return countdown(n - 1)
+    """)
+    countdown = _by_qualname(index, "countdown")
+
+    assert index.wildcard_uncertain_globals == {}
+    assert countdown.func_id in graph.adj_list[countdown.func_id]
+    assert countdown.is_recursive is True
+    assert [r.functions for r in graph.recursion_components] == [[countdown.func_id]]
+    assert graph.unresolved_calls == []
+
+
+def test_a_wildcard_import_binds_no_lexical_name():
+    """Uncertainty is recorded without inventing a binding for the import."""
+    index, _ = _build(WILDCARD_REPRODUCTION)
+    module = index.functions["<module>"]
+    run = _by_qualname(index, "run")
+    transform = _by_qualname(index, "transform")
+
+    # No ``*`` local, no guessed export name, and nothing claimed as shadowed:
+    # the module function is still indexed, it is only no longer a certain
+    # target. ``shadowed_names`` keeps meaning "provably not this function".
+    assert module.local_variables == set()
+    assert module.shadowed_names == set()
+    assert run.shadowed_names == set()
+    assert transform.name == "transform"
+    assert index.name_to_funcs["transform"] == [transform]
+    assert index.wildcard_uncertain_globals == {"transform": 4}
+    assert bound_names(_parse(WILDCARD_REPRODUCTION).body[1]) == []
+
+
+def test_wildcard_reproduction_has_no_edge_to_the_global_function():
+    """The reviewer's reproduction no longer links ``run`` to ``transform``."""
+    index, graph = _build(WILDCARD_REPRODUCTION)
+    run = _by_qualname(index, "run")
+    transform = _by_qualname(index, "transform")
+
+    assert transform.func_id not in graph.adj_list[run.func_id]
+    assert f"{run.func_id} -->" not in graph.to_mermaid().replace("@", "_")
+    assert [
+        (site.caller_id, site.callee_name, site.unresolved_reason)
+        for site in graph.unresolved_calls
+    ] == [(run.func_id, "transform", WILDCARD_REASON)]
+
+
+def test_wildcard_reproduction_is_reported_as_an_incomplete_call_graph():
+    """Complexity analysis keeps the ambiguous call explicitly unresolved."""
+    tree, error = SafeASTParser().parse_code(WILDCARD_REPRODUCTION)
+    assert error is None
+
+    result = ComplexityAnalyzer().analyze(tree)
+
+    assert result.call_graph_complete is False
+    assert result.analysis_complete is False
+    assert [
+        (call["callee_name"], call["unresolved_reason"])
+        for call in result.unresolved_calls
+    ] == [("transform", WILDCARD_REASON)]
+    assert all(
+        site["callee_name"] != "transform" or site["is_resolved"] is False
+        for site in result.call_graph["call_sites"]
+    )
+
+
+def test_analyze_endpoint_reports_the_wildcard_ambiguous_call(client):
+    """The reviewer's reproduction through POST /api/analyze."""
+    response = client.post("/api/analyze", json={
+        "title": "Wildcard import rebinding",
+        "code": WILDCARD_REPRODUCTION,
+    })
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["success"] is True
+    assert data["call_graph_complete"] is False
+    assert [
+        (call["callee_name"], call["unresolved_reason"])
+        for call in data["unresolved_calls"]
+    ] == [("transform", WILDCARD_REASON)]
+    resolved_targets = {
+        site["callee_name"]
+        for site in data["call_graph"]["call_sites"]
+        if site["is_resolved"]
+    }
+    assert "transform" not in resolved_targets
+
+
+def test_wildcard_analysis_is_deterministic_and_leaves_the_ast_untouched():
+    """Repeated analysis of one tree gives one answer and does not mutate it."""
+    tree = _parse(WILDCARD_REPRODUCTION)
+    before = ast.dump(tree, include_attributes=True)
+
+    first = FunctionIndex.from_ast(tree)
+    second = FunctionIndex.from_ast(tree)
+
+    assert first.wildcard_uncertain_globals == second.wildcard_uncertain_globals
+    assert ast.dump(tree, include_attributes=True) == before
+    assert [
+        (s.caller_id, s.callee_id, s.unresolved_reason)
+        for s in CallGraph(first).call_sites
+    ] == [
+        (s.caller_id, s.callee_id, s.unresolved_reason)
+        for s in CallGraph(second).call_sites
+    ]
