@@ -76,3 +76,18 @@ def test_fixed_multiplier_is_constant(expr):
 def test_empty_repetition_inside_comprehension_is_not_a_matrix():
     result = _analysis("[[] * n for _ in range(n)]")
     assert result.space_complexity == "O(n)"
+
+
+@pytest.mark.parametrize("expr", ["[*[]] * n", "[*(), *[]] * n", "[*'', *{}] * n", "[*[*[]]] * n"])
+def test_starred_unpacking_of_empty_literals_is_constant(expr):
+    space, allocations = _allocations(expr)
+    assert space == "O(1)"
+    assert "Linear Array Allocation" not in allocations
+    assert _analysis(expr).space_complexity == "O(1)"
+
+
+@pytest.mark.parametrize("expr", ["[*arr] * n", "[*[0]] * n", "[*{'a': 1}] * n", "[*[], 0] * n"])
+def test_starred_unpacking_that_may_yield_items_stays_linear(expr):
+    space, allocations = _allocations(expr)
+    assert space == "O(n)"
+    assert allocations == ["Linear Array Allocation"]

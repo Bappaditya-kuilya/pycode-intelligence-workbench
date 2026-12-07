@@ -227,9 +227,32 @@ def _is_constant_int(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool)
 
 
+def _may_yield_items(node: ast.AST) -> bool:
+    """Return False only when iterating ``node`` provably yields nothing.
+
+    Literals are inspected, including starred unpacking inside them
+    (``[*[]]`` and ``[*(), *""]`` are empty). Any other iterable, such as
+    a name or a call, may yield items.
+    """
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return any(
+            _may_yield_items(elt.value) if isinstance(elt, ast.Starred) else True
+            for elt in node.elts
+        )
+    if isinstance(node, ast.Dict):
+        # A None key is ``**mapping`` unpacking; iterating a dict yields its keys.
+        return any(key is not None or _may_yield_items(value) for key, value in zip(node.keys, node.values))
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+        return len(node.value) > 0
+    return True
+
+
 def _is_nonempty_list_literal(node: ast.AST) -> bool:
-    """Return True when ``node`` is a list literal with at least one element."""
-    return isinstance(node, ast.List) and len(node.elts) > 0
+    """Return True when ``node`` is a list literal that is not provably empty.
+
+    ``[0]`` and ``[*items]`` count; ``[]`` and ``[*[]]`` do not.
+    """
+    return isinstance(node, ast.List) and _may_yield_items(node)
 
 
 def _is_nonempty_collection_operand(node: ast.AST) -> bool:
