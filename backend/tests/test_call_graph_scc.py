@@ -251,3 +251,52 @@ def test_scc_and_complexity_deterministic_across_hash_seeds():
         outputs.append(json.loads(proc.stdout))
 
     assert outputs[0] == outputs[1] == outputs[2]
+
+
+def test_get_reachable_from_handles_empty_chain_tree_cycle_and_disconnected(parser):
+    # Empty graph
+    empty_cg = _build_call_graph(parser, "x = 1\n")
+    assert empty_cg.get_reachable_from("missing") == {"missing"}
+
+    # Chain, tree, cycle, and disconnected component
+    source = (
+        "def root(): return left() + right()\n"
+        "def left(): return leaf_a()\n"
+        "def right(): return leaf_b() + cyc_a()\n"
+        "def leaf_a(): return 1\n"
+        "def leaf_b(): return 2\n"
+        "def cyc_a(): return cyc_b()\n"
+        "def cyc_b(): return cyc_a()\n"
+        "def isolated(): return isolated_child()\n"
+        "def isolated_child(): return 3\n"
+    )
+    cg = _build_call_graph(parser, source)
+    name_to_id = {info.name: fid for fid, info in cg.index.functions.items() if fid != "<module>"}
+
+    reachable_from_root = {cg.index.functions[fid].name for fid in cg.get_reachable_from(name_to_id["root"])}
+    assert reachable_from_root == {"root", "left", "right", "leaf_a", "leaf_b", "cyc_a", "cyc_b"}
+
+    reachable_from_cyc = {cg.index.functions[fid].name for fid in cg.get_reachable_from(name_to_id["cyc_a"])}
+    assert reachable_from_cyc == {"cyc_a", "cyc_b"}
+
+    reachable_from_isolated = {cg.index.functions[fid].name for fid in cg.get_reachable_from(name_to_id["isolated"])}
+    assert reachable_from_isolated == {"isolated", "isolated_child"}
+
+
+def test_get_reachable_from_large_synthetic_graph():
+    """Issue #129: BFS reachability handles large graphs without O(V^2) queue shifting."""
+    cg = CallGraph.__new__(CallGraph)
+    n = 5000
+    adj = {}
+    for i in range(n):
+        targets = set()
+        if i + 1 < n:
+            targets.add(f"f{i + 1}")
+        if i + 2 < n:
+            targets.add(f"f{i + 2}")
+        adj[f"f{i}"] = targets
+    cg.adj_list = adj
+
+    reachable = cg.get_reachable_from("f0")
+    assert len(reachable) == n
+    assert "f0" in reachable and f"f{n - 1}" in reachable
