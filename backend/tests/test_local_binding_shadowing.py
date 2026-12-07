@@ -1427,3 +1427,161 @@ def test_wildcard_analysis_is_deterministic_and_leaves_the_ast_untouched():
         (s.caller_id, s.callee_id, s.unresolved_reason)
         for s in CallGraph(second).call_sites
     ]
+
+
+# ------------------------------------------------------------------------------
+# Wildcard imports and module execution order (second review follow-up)
+# ------------------------------------------------------------------------------
+#
+# Module-level calls are judged by their own position, because the module binds
+# names in source order. Two shapes break the "written above the import, so it
+# ran before it" shortcut: a loop reaches the call again after the import, and a
+# definition placed after the import says nothing about a call that ran before
+# that definition.
+
+# Module-level loops that re-reach the call on line 5 after the import.
+WILDCARD_REENTRANT_SOURCES = [
+    ("for_loop", """\
+def transform(values):
+    return len(values)
+
+for i in range(2):
+    transform([i])
+    from external_module import *
+"""),
+    ("while_loop", """\
+def transform(values):
+    return len(values)
+
+while pending:
+    transform([1])
+    from external_module import *
+"""),
+    ("nested_loop", """\
+def transform(values):
+    return len(values)
+
+for i in range(2):
+    transform([i])
+    for j in range(2):
+        from external_module import *
+"""),
+    ("for_else", """\
+def transform(values):
+    return len(values)
+
+for i in range(2):
+    transform([i])
+else:
+    from external_module import *
+"""),
+    ("comprehension_in_loop", """\
+def transform(values):
+    return len(values)
+
+for i in range(2):
+    results = [transform([x]) for x in range(3)]
+    from external_module import *
+"""),
+]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [case[1] for case in WILDCARD_REENTRANT_SOURCES],
+    ids=[case[0] for case in WILDCARD_REENTRANT_SOURCES],
+)
+def test_module_call_reached_again_after_a_wildcard_import_is_uncertain(source):
+    """A loop iteration runs the call again, after the import has executed."""
+    compile(source, "<wildcard-case>", "exec")
+
+    index, graph = _build(source)
+    module = index.functions["<module>"]
+    transform = _by_qualname(index, "transform")
+
+    assert transform.func_id not in graph.adj_list["<module>"]
+    sites = _sites(module, "transform")
+    assert sites, "expected the module-level call to be recorded"
+    for site in sites:
+        assert site.is_resolved is False
+        assert site.callee_id is None
+        assert site.unresolved_reason == WILDCARD_REASON
+
+
+def test_a_later_definition_does_not_restore_certainty_for_an_earlier_call():
+    """The module ends certain, but the call on line 6 did not run there."""
+    index, graph = _build("""\
+def transform(values):
+    return len(values)
+
+from external_module import *
+
+transform([1])
+
+def transform(values):
+    return len(values)
+""")
+    module = index.functions["<module>"]
+
+    # The definition on line 8 makes the binding certain once the module has
+    # finished, which is why the end state alone cannot judge this call.
+    assert index.wildcard_uncertain_globals == {}
+    assert index.wildcard_import_lines == [4]
+    assert [
+        (site.lineno, site.is_resolved, site.unresolved_reason)
+        for site in _sites(module, "transform")
+    ] == [(6, False, WILDCARD_REASON)]
+    assert graph.adj_list["<module>"] == set()
+
+
+def test_a_loop_whose_wildcard_import_follows_it_keeps_resolution():
+    """The loop finishes before the import runs, so its call is unaffected."""
+    index, graph = _build("""\
+def transform(values):
+    return len(values)
+
+for i in range(2):
+    transform([i])
+
+from external_module import *
+
+transform([3])
+""")
+    module = index.functions["<module>"]
+    transform = _by_qualname(index, "transform")
+
+    assert index.wildcard_reentrant_ranges == []
+    before, after = sorted(_sites(module, "transform"), key=lambda s: s.lineno)
+    assert (before.lineno, before.is_resolved, before.callee_id) == (
+        5, True, transform.func_id,
+    )
+    assert (after.lineno, after.is_resolved, after.unresolved_reason) == (
+        9, False, WILDCARD_REASON,
+    )
+
+
+def test_a_definition_between_two_wildcard_imports_resolves_only_later_calls():
+    """Certainty is established at the ``def`` and lost again at the next import."""
+    index, graph = _build("""\
+from first_module import *
+
+def transform(values):
+    return len(values)
+
+transform([1])
+
+from second_module import *
+
+transform([2])
+""")
+    module = index.functions["<module>"]
+    transform = _by_qualname(index, "transform")
+
+    assert index.wildcard_import_lines == [1, 8]
+    first, second = sorted(_sites(module, "transform"), key=lambda s: s.lineno)
+    assert (first.lineno, first.is_resolved, first.callee_id) == (
+        6, True, transform.func_id,
+    )
+    assert (second.lineno, second.is_resolved, second.unresolved_reason) == (
+        10, False, WILDCARD_REASON,
+    )
