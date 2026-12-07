@@ -460,3 +460,45 @@ def test_invalid_input_type_rejected():
     with pytest.raises(TypeError) as exc:
         discover_scopes(ast.Pass())  # type: ignore
     assert "Expected ast.Module instance" in str(exc.value)
+
+
+def test_module_scope_line_range_derived_from_ast_body():
+    """Issue #130: Module scope spans from line 1 to max end_lineno of top-level statements."""
+    # Single-line module
+    single = discover_scopes(ast.parse("x = 1"))
+    assert single[0].lineno == 1
+    assert single[0].end_lineno == 1
+
+    # Multi-line module with functions, classes, nested scopes, comments, and trailing blank lines
+    code = (
+        "# header comment\n"
+        "import math\n\n"
+        "x = 1\n\n"
+        "class Box:\n"
+        "    def value(self):\n"
+        "        def inner():\n"
+        "            return x\n"
+        "        return inner()\n\n"
+        "result = Box().value()\n"
+        "# trailing comment\n\n\n"
+    )
+    scopes = discover_scopes(ast.parse(code))
+    assert [s.scope_id for s in scopes] == [
+        "<module>",
+        "class_body:Box@6",
+        "Box.value@7",
+        "Box.value.inner@8",
+    ]
+    assert scopes[0].lineno == 1
+    assert scopes[0].end_lineno == 12
+    assert scopes[1].lineno == 6
+    assert scopes[1].end_lineno == 10
+    assert scopes[2].lineno == 7
+    assert scopes[2].end_lineno == 10
+    assert scopes[3].lineno == 8
+    assert scopes[3].end_lineno == 9
+
+    # Empty module has no statement coordinates
+    empty = discover_scopes(ast.parse(""))
+    assert empty[0].lineno is None
+    assert empty[0].end_lineno is None

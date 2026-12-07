@@ -61,8 +61,18 @@ def discover_scopes(tree: ast.Module) -> List[ScopeDefinition]:
     seen_ids: Set[str] = set()
 
     # 2. Add top-level Module Scope
-    module_lineno = getattr(tree, "lineno", 1) or 1
-    module_end_lineno = getattr(tree, "end_lineno", 1) or 1
+    stmt_end_linenos = [
+        end
+        for stmt in tree.body
+        for end in (getattr(stmt, "end_lineno", None) or getattr(stmt, "lineno", None),)
+        if end is not None
+    ]
+    module_lineno = getattr(tree, "lineno", None)
+    if module_lineno is None and stmt_end_linenos:
+        module_lineno = 1
+    module_end_lineno = getattr(tree, "end_lineno", None)
+    if module_end_lineno is None and stmt_end_linenos:
+        module_end_lineno = max(stmt_end_linenos)
     module_scope = ScopeDefinition(
         scope_id="<module>",
         name="<module>",
