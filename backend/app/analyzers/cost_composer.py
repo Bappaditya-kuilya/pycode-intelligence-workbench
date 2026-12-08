@@ -104,6 +104,87 @@ def _binds_name_without_name_node(node: ast.AST, name: str) -> bool:
     return False
 
 
+# Calls that always build a new built-in container (unless the name is rebound in the source)
+_BUILTIN_CONTAINER_CALLS = frozenset({"list", "dict", "set", "sorted"})
+
+
+def _name_is_rebound(scope: Optional[ast.AST], name: str) -> bool:
+    """Return True when ``name`` is bound anywhere in ``scope`` (so a built-in of that name may be shadowed)."""
+    if scope is None:
+        return False
+    for node in ast.walk(scope):
+        if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
+            return True
+        if _binds_name_without_name_node(node, name):
+            return True
+    return False
+
+
+def _is_builtin_container_expr(node: Optional[ast.AST], scope: Optional[ast.AST]) -> bool:
+    """Return True when evaluating ``node`` provably yields a built-in list, dict or set."""
+    if isinstance(node, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)):
+        return True
+    if isinstance(node, ast.BinOp):
+        # [0] * n and n * [0] are lists; a list display on the left of + makes a list (or raises)
+        if isinstance(node.op, ast.Mult):
+            return isinstance(node.left, (ast.List, ast.ListComp)) or isinstance(node.right, (ast.List, ast.ListComp))
+        if isinstance(node.op, ast.Add):
+            return isinstance(node.left, (ast.List, ast.ListComp))
+        return False
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        func = node.func.id
+        return func in _BUILTIN_CONTAINER_CALLS and not _name_is_rebound(scope, func)
+    return False
+
+
+def _is_builtin_container_local(scope: Optional[ast.AST], name: str) -> bool:
+    """Return True when ``name`` is provably a built-in list, dict or set in ``scope``.
+
+    The evidence is either a ``list``/``dict``/``set`` annotation (``List[int]``
+    and similar included), or bindings that are all plain assignments of a
+    built-in container expression (a display, a comprehension, ``[0] * n``, or
+    a call to ``list``/``dict``/``set``/``sorted``), optionally followed by
+    augmented assignments, which keep the type. A parameter without such an
+    annotation, any other binding form, or a ``global``/``nonlocal``
+    declaration leaves the type unproven.
+    """
+    if scope is None or not name:
+        return False
+    annotation = _receiver_annotation(scope, name)
+    if annotation is not None:
+        return LocalTypeInference.infer_annotation_type(annotation) in ("list", "dict", "set")
+    if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        params = scope.args
+        if any(
+            arg is not None and arg.arg == name
+            for arg in params.posonlyargs + params.args + params.kwonlyargs + [params.vararg, params.kwarg]
+        ):
+            return False
+
+    accepted: Set[int] = set()
+    bound = False
+    for node in ast.walk(scope):
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names:
+            return False
+        if _binds_name_without_name_node(node, name):
+            return False
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+            if len(node.targets) != 1 or not _is_builtin_container_expr(node.value, scope):
+                return False
+            accepted.add(id(node.targets[0]))
+            bound = True
+        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name) and node.target.id == name:
+            accepted.add(id(node.target))
+
+    if not bound:
+        return False
+    return all(
+        id(node) in accepted
+        for node in ast.walk(scope)
+        if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del))
+    )
+
+
 def _is_fixed_size_local(scope: Optional[ast.AST], name: str) -> bool:
     """Return True when ``name`` is provably a fixed-size collection in ``scope``.
 
@@ -1061,7 +1142,14 @@ class CostComposer:
                 )
             if _is_fixed_size_literal(receiver) or _is_fixed_size_local(scope_node, receiver_name):
                 return ComplexityClass.constant(), True, f"Container method 'clear' releases a fixed number of entries in O(1) time on fixed-size literal '{receiver_name or 'literal'}'"
-            return ComplexityClass.linear(), True, f"Container method 'clear' releases every retained entry in O(n) time on '{receiver_name}' (assuming standard built-in type)"
+            if _is_builtin_container_local(scope_node, receiver_name):
+                return ComplexityClass.linear(), True, f"Container method 'clear' releases every retained entry in O(n) time on built-in container '{receiver_name}'"
+            target = receiver_name or (ast.unparse(receiver) if receiver is not None and hasattr(ast, "unparse") else "receiver")
+            return (
+                ComplexityClass.unknown(f"clear() on '{target}' whose type is not established as a built-in container"),
+                False,
+                f"clear() on '{target}': no annotation or binding establishes it as a built-in list, dict or set",
+            )
 
         if method_name == "pop":
             if call_node.args:
@@ -1363,8 +1451,8 @@ class CostComposer:
             if is_valid:
                 return c_cost, True, desc
             if method_name == "clear":
-                # The receiver is declared as a non-built-in type: keep it unresolved
-                # instead of applying the built-in method model by name.
+                # The receiver is not proven to be a built-in container: keep it
+                # unresolved instead of applying the built-in method model by name.
                 return c_cost, False, desc
 
         if site.callee_name in BUILTIN_METHOD_COST_MODEL:

@@ -2,9 +2,11 @@
 
 The container method resolver and BUILTIN_METHOD_COST_MODEL both modelled
 ``clear()`` as O(1). Clearing a list, dict or set releases every retained
-entry, so it is O(n) in the number of entries. A fixed-size literal stays
-O(1), and a receiver declared as a non-built-in type stays unresolved
-instead of receiving built-in semantics by method name alone.
+entry, so it is O(n) in the number of entries. That model applies only
+when an annotation or the receiver's bindings establish it as a built-in
+list, dict or set. A fixed-size literal stays O(1), and an unannotated,
+custom-typed or otherwise unproven receiver stays unresolved instead of
+receiving built-in semantics from the method name alone.
 """
 
 import ast
@@ -25,10 +27,6 @@ def _process(source: str):
 @pytest.mark.parametrize(
     "source",
     [
-        """
-        def process(items):
-            items.clear()
-        """,
         """
         def process(items: list):
             items.clear()
@@ -59,6 +57,21 @@ def _process(source: str):
                 buf.append(i)
             buf.clear()
         """,
+        """
+        def process(data):
+            seen = set(data)
+            seen.clear()
+        """,
+        """
+        def process(data):
+            index = {x: i for i, x in enumerate(data)}
+            index.clear()
+        """,
+        """
+        def process(data):
+            buf: list = data
+            buf.clear()
+        """,
     ],
 )
 def test_clear_on_builtin_container_is_linear(source):
@@ -70,7 +83,7 @@ def test_clear_on_builtin_container_is_linear(source):
 def test_clear_inside_input_loop_scales_with_the_loop():
     analysis = _process(
         """
-        def process(items, n):
+        def process(items: list, n):
             for _ in range(n):
                 items.clear()
         """
@@ -106,8 +119,8 @@ def test_clear_on_fixed_size_literal_is_constant(source):
 @pytest.mark.parametrize(
     "body",
     [
-        # Rebound to the input collection
-        "buf = []\n    buf = data",
+        # Rebound to a new list built from the input
+        "buf = []\n    buf = list(data)",
         # Grown by the input with an augmented assignment
         "buf = []\n    buf += data",
         # Grown through an alias
@@ -134,13 +147,76 @@ def test_literal_that_can_grow_is_not_treated_as_fixed(body):
         def process(queue: "Queue"):
             queue.clear()
         """,
+        """
+        def process(items: Optional[list]):
+            items.clear()
+        """,
     ],
 )
-def test_clear_on_non_builtin_receiver_stays_unresolved(source):
+def test_clear_on_custom_typed_receiver_stays_unresolved(source):
     analysis = _process(source)
     assert analysis["time_complexity"].startswith("Unknown")
     assert analysis["analysis_status"] == "PARTIAL"
     assert analysis["confidence"] == "LOW"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Unannotated parameter: could be any object with a clear() method
+        """
+        def process(items):
+            items.clear()
+        """,
+        """
+        def process(items, n):
+            for _ in range(n):
+                items.clear()
+        """,
+        # Bound to an unproven value
+        """
+        def process(data):
+            buf = data
+            buf.clear()
+        """,
+        """
+        def process(factory):
+            buf = factory()
+            buf.clear()
+        """,
+        # Attribute receivers carry no local type evidence
+        """
+        def process(self):
+            self.cache.clear()
+        """,
+        # A shadowed constructor does not prove a built-in type
+        """
+        def process(data):
+            list = make_custom
+            buf = list(data)
+            buf.clear()
+        """,
+        # One unproven binding is enough to lose the evidence
+        """
+        def process(data, flag):
+            buf = []
+            if flag:
+                buf = data
+            buf.clear()
+        """,
+        """
+        def process(data):
+            for buf in data:
+                buf.clear()
+        """,
+    ],
+)
+def test_clear_on_unproven_receiver_stays_unresolved(source):
+    analysis = _process(source)
+    assert analysis["time_complexity"].startswith("Unknown")
+    assert analysis["analysis_status"] == "PARTIAL"
+    assert analysis["confidence"] == "LOW"
+    assert any("clear" in str(cost) for cost in analysis["unresolved_costs"])
 
 
 def test_fallback_cost_model_agrees_with_resolver():
@@ -166,7 +242,7 @@ def test_rebinding_outside_plain_assignment_is_not_treated_as_fixed(rebind):
     assert analysis["time_complexity"] != "O(1)"
 
 
-def test_match_capture_rebinding_before_clear_is_linear():
+def test_match_capture_rebinding_before_clear_is_unresolved():
     analysis = _process(
         """
         def process(data):
@@ -177,7 +253,10 @@ def test_match_capture_rebinding_before_clear_is_linear():
             buf.clear()
         """
     )
-    assert analysis["time_complexity"] == "O(n)"
+    # The capture may bind any object, so neither the fixed-size proof nor
+    # the built-in type evidence holds
+    assert analysis["time_complexity"].startswith("Unknown")
+    assert analysis["analysis_status"] == "PARTIAL"
 
 
 def test_match_on_other_names_keeps_the_literal_fixed():
