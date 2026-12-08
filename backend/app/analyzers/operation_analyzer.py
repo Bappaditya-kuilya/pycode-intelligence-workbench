@@ -227,6 +227,34 @@ def _is_constant_int(node: ast.AST) -> bool:
     return isinstance(node, ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool)
 
 
+def _may_yield_items(node: ast.AST) -> bool:
+    """Return False only when iterating ``node`` provably yields nothing.
+
+    Literals are inspected, including starred unpacking inside them
+    (``[*[]]`` and ``[*(), *""]`` are empty). Any other iterable, such as
+    a name or a call, may yield items.
+    """
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return any(
+            _may_yield_items(elt.value) if isinstance(elt, ast.Starred) else True
+            for elt in node.elts
+        )
+    if isinstance(node, ast.Dict):
+        # A None key is ``**mapping`` unpacking; iterating a dict yields its keys.
+        return any(key is not None or _may_yield_items(value) for key, value in zip(node.keys, node.values))
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+        return len(node.value) > 0
+    return True
+
+
+def _is_nonempty_list_literal(node: ast.AST) -> bool:
+    """Return True when ``node`` is a list literal that is not provably empty.
+
+    ``[0]`` and ``[*items]`` count; ``[]`` and ``[*[]]`` do not.
+    """
+    return isinstance(node, ast.List) and _may_yield_items(node)
+
+
 def _is_nonempty_collection_operand(node: ast.AST) -> bool:
     """Return True when ``node`` is a non-empty collection usable as a
     multiplication operand.
@@ -616,10 +644,12 @@ class OperationAnalyzer:
                 is_list_mult = False
                 var_operand = "n"
 
-                if isinstance(node.left, ast.List) and isinstance(node.right, (ast.Name, ast.Call)):
+                # Only a non-empty literal grows with the multiplier: [] * n is
+                # always [], while [[]] * n holds n references to one shared list.
+                if _is_nonempty_list_literal(node.left) and isinstance(node.right, (ast.Name, ast.Call)):
                     is_list_mult = True
                     var_operand = ast.unparse(node.right) if hasattr(ast, "unparse") else "n"
-                elif isinstance(node.right, ast.List) and isinstance(node.left, (ast.Name, ast.Call)):
+                elif _is_nonempty_list_literal(node.right) and isinstance(node.left, (ast.Name, ast.Call)):
                     is_list_mult = True
                     var_operand = ast.unparse(node.left) if hasattr(ast, "unparse") else "n"
 
