@@ -341,6 +341,14 @@ export interface HistoryItem {
   created_at: string;
 }
 
+/**
+ * Outcome of `DELETE /api/history/{submission_id}`.
+ * - `"deleted"`: the backend removed the record (HTTP 204).
+ * - `"not_found"`: the record no longer exists, e.g. it was already deleted (HTTP 404).
+ * Any other failure is raised as an Error by the API helper.
+ */
+export type HistoryDeleteOutcome = "deleted" | "not_found";
+
 export interface HistoryDetail extends HistoryItem {
   code: string;
   complexity_reasoning: string;

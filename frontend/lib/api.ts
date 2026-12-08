@@ -3,6 +3,7 @@ import {
   HistoryItem,
   HistoryDetail,
   HistoryComparisonResponse,
+  HistoryDeleteOutcome,
 } from "@/types/analysis";
 
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000/api";
@@ -55,6 +56,30 @@ export async function getHistoryDetail(submissionId: string): Promise<HistoryDet
   }
 
   return response.json();
+}
+
+/**
+ * Deletes a saved analysis through `DELETE /api/history/{submission_id}`.
+ *
+ * Resolves `"deleted"` on HTTP 204 and `"not_found"` on HTTP 404 (the record is
+ * already gone). Throws an Error carrying the server detail for any other failure,
+ * so callers can keep the record and surface a recoverable error.
+ */
+export async function deleteHistoryItem(submissionId: string): Promise<HistoryDeleteOutcome> {
+  const response = await fetch(`${API_BASE}/history/${encodeURIComponent(submissionId)}`, {
+    method: "DELETE",
+  });
+
+  if (response.status === 404) {
+    return "not_found";
+  }
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({ detail: null }));
+    throw new Error(errorData.detail || `Failed to delete analysis record: ${response.status}`);
+  }
+
+  return "deleted";
 }
 
 export async function compareHistory(
