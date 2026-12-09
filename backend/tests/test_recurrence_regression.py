@@ -788,4 +788,58 @@ def fib(n):
     assert fib_analysis["analysis_status"] == "PARTIAL"
     assert fib_analysis["analysis_complete"] is False
 
+def test_multiple_positional_values_are_preserved_in_varargs(analyzer, parser):
+    """Multiple positional arguments must not overwrite each other in *args."""
+    import ast
+
+    tree, err = parser.parse_code("""
+def f(*args):
+    return f(10, 20, 30)
+""")
+    assert err is None
+
+    func = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef))
+    call = next(n for n in ast.walk(func) if isinstance(n, ast.Call))
+    mapped = list(analyzer.recursion_analyzer._iter_mapped_call_arguments(func, call))
+
+    assert [name for name, _ in mapped] == ["args", "args", "args"]
+    assert [ast.unparse(arg) for _, arg in mapped] == ["10", "20", "30"]
+
+
+def test_multiple_keyword_values_are_preserved_in_kwargs(analyzer, parser):
+    """Distinct keyword entries must not overwrite each other in **kwargs."""
+    import ast
+
+    tree, err = parser.parse_code("""
+def f(**kwargs):
+    return f(**{"first": 10, "second": 20, "third": 30})
+""")
+    assert err is None
+
+    func = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef))
+    call = next(n for n in ast.walk(func) if isinstance(n, ast.Call))
+    mapped = list(analyzer.recursion_analyzer._iter_mapped_call_arguments(func, call))
+
+    assert [name for name, _ in mapped] == ["kwargs", "kwargs", "kwargs"]
+    assert [ast.unparse(arg) for _, arg in mapped] == ["10", "20", "30"]
+
+
+def test_dynamic_starred_arguments_make_later_positional_mapping_ambiguous(
+    analyzer, parser
+):
+    """An unresolved *args expansion must not shift later arguments incorrectly."""
+    import ast
+
+    tree, err = parser.parse_code("""
+def f(first, second, *rest):
+    return f(first, *items, second // 2)
+""")
+    assert err is None
+
+    func = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef))
+    call = next(n for n in ast.walk(func) if isinstance(n, ast.Call))
+    mapped = list(analyzer.recursion_analyzer._iter_mapped_call_arguments(func, call))
+
+    assert [name for name, _ in mapped] == ["first"]
+
 
