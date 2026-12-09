@@ -6,7 +6,7 @@ export default defineConfig({
   plugins: [react()],
   test: {
     environment: "jsdom",
-    include: ["components/**/*.test.{ts,tsx}"],
+    include: ["components/**/*.test.{ts,tsx}", "lib/api.test.ts"],
   },
   resolve: {
     alias: {
