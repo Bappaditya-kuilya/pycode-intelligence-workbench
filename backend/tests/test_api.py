@@ -101,3 +101,24 @@ def test_history_default_limit(client: TestClient):
 
     assert response.status_code == 200
     assert isinstance(response.json(), list)
+
+
+def test_delete_history_item_removes_record_and_reports_missing(client: TestClient):
+    """Contract used by the history drawer delete control (issue #49):
+    204 on success, the record disappears from list and detail, and a second
+    delete of the same record returns 404."""
+    created = client.post("/api/analyze", json={"title": "Delete Me", "code": "def f():\n    return 1\n"})
+    assert created.status_code == 200
+    submission_id = created.json()["submission_id"]
+    assert any(item["submission_id"] == submission_id for item in client.get("/api/history").json())
+
+    deleted = client.delete(f"/api/history/{submission_id}")
+    assert deleted.status_code == 204
+    assert deleted.content == b""
+
+    assert not any(item["submission_id"] == submission_id for item in client.get("/api/history").json())
+    assert client.get(f"/api/history/{submission_id}").status_code == 404
+
+    again = client.delete(f"/api/history/{submission_id}")
+    assert again.status_code == 404
+    assert again.json()["detail"] == "Submission not found."

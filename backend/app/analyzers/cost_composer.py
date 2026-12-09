@@ -8,6 +8,13 @@ from app.analyzers.loop_analyzer import LoopAnalyzer, LoopInfo
 from app.analyzers.recursion_analyzer import RecursionAnalyzer
 from app.analyzers.recurrence_solver import RecurrenceRelation, RecurrenceSolver
 from app.analyzers.operation_analyzer import LocalTypeInference, OperationAnalyzer, OperationReport
+from app.analyzers.operation_analyzer import (
+    MATERIALIZING_COLLECTION_CONSTRUCTORS,
+    OperationAnalyzer,
+    OperationReport,
+    _scope_body,
+    is_constant_sized_materializing_call,
+)
 from app.schemas.analysis import SpaceBreakdown, RecurrenceInfo
 
 
@@ -25,6 +32,8 @@ BUILTIN_COST_MODEL: Dict[str, ComplexityClass] = {
     "reversed": ComplexityClass.constant(),
     "next": ComplexityClass.constant(),
     "iter": ComplexityClass.constant(),
+    "anext": ComplexityClass.constant(),
+    "aiter": ComplexityClass.constant(),
     "hash": ComplexityClass.constant(),
     "ord": ComplexityClass.constant(),
     "chr": ComplexityClass.constant(),
@@ -1182,6 +1191,19 @@ class CostComposer:
 
         return ComplexityClass.unknown(f"unknown method '{method_name}'"), False, f"Unknown method '{method_name}' on '{receiver_name}'"
 
+    def _shadowed_names_for_caller(self, caller_id: str, call_node: Optional[ast.AST] = None) -> Set[str]:
+        caller_info = self.index.functions.get(caller_id)
+        if caller_info is None:
+            return set()
+        module_tree = self.index.module_func.node if self.index.module_func is not None else None
+        body, _ = _scope_body(caller_info.node)
+        return self.operation_analyzer.get_shadowed_names(
+            body,
+            tree=caller_info.node,
+            module_tree=module_tree,
+            target_node=call_node,
+        )
+
     def _resolve_builtin_function_cost(
         self, site: CallSite
     ) -> Tuple[ComplexityClass, bool, str]:
@@ -1398,6 +1420,17 @@ class CostComposer:
                 "sorted() Timsort worst-case O(n log n) (assuming O(1) comparison cost for primitive elements; non-constant __lt__ scales total time as O(n log n * T_cmp))",
             )
 
+        if (
+            fname in MATERIALIZING_COLLECTION_CONSTRUCTORS
+            and call is not None
+            and is_constant_sized_materializing_call(call, self._shadowed_names_for_caller(site.caller_id, call))
+        ):
+            return (
+                ComplexityClass.constant(),
+                True,
+                f"Built-in '{fname}()' on constant-sized iterable evaluates in O(1)",
+            )
+
         if fname in BUILTIN_COST_MODEL:
             return BUILTIN_COST_MODEL[fname], True, f"Built-in function '{fname}'"
 
@@ -1418,6 +1451,17 @@ class CostComposer:
                     if arg_work > ComplexityClass.constant():
                         return arg_work, True, f"Generator '{site.callee_name}' unconsumed (body deferred), but call arguments evaluated in {arg_work.big_o}"
                     return ComplexityClass.constant(), True, f"Generator '{site.callee_name}' instantiated in O(1) without consumption (body execution deferred)"
+
+            # Check async-generator deferred execution: calling an async generator
+            # function only creates an async-generator object; its body runs when the
+            # object is advanced (async for, an eager async comprehension, anext()).
+            # Call arguments are still evaluated eagerly at the call site.
+            if callee_info and callee_info.is_async_generator:
+                arg_work, _, _ = self._evaluate_nested_call_args(site.call_node)
+                if not site.is_consumed_generator:
+                    if arg_work > ComplexityClass.constant():
+                        return arg_work, True, f"Async generator '{site.callee_name}' not advanced (body deferred), but call arguments evaluated in {arg_work.big_o}"
+                    return ComplexityClass.constant(), True, f"Async generator '{site.callee_name}' object created in O(1) without advancement (body execution deferred)"
 
             # Check coroutine unawaited creation: creating a coroutine object without awaiting it is O(1)
             # BUT its call arguments are evaluated eagerly at call site!

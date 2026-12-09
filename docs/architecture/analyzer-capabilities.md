@@ -149,7 +149,7 @@ If a local variable shares its name with an indexed function, the name is record
 
 ### 4.2 Built-in and Container Operation Sets
 
-- `BUILTIN_OPERATIONS`: `len`, `range`, `enumerate`, `zip`, `min`, `max`, `sum`, `sorted`, `reversed`, `map`, `filter`, `any`, `all`, `abs`, `round`, `int`, `float`, `str`, `bool`, `list`, `dict`, `set`, `tuple`, `print`, `next`, `iter`, `hash`, `ord`, `chr`, `id`, `repr`.
+- `BUILTIN_OPERATIONS`: `len`, `range`, `enumerate`, `zip`, `min`, `max`, `sum`, `sorted`, `reversed`, `map`, `filter`, `any`, `all`, `abs`, `round`, `int`, `float`, `str`, `bool`, `list`, `dict`, `set`, `tuple`, `print`, `next`, `iter`, `anext`, `aiter`, `hash`, `ord`, `chr`, `id`, `repr`.
 - `BUILTIN_CONTAINER_METHODS`: `append`, `extend`, `pop`, `insert`, `remove`, `clear`, `index`, `count`, `sort`, `reverse`, `copy`, `get`, `keys`, `values`, `items`, `update`, `add`, `discard`.
 
 ### 4.3 Strongly Connected Components (SCCs)
@@ -279,8 +279,8 @@ The file-wide optimization suggestions come from `OperationAnalyzer.analyze_all_
 BUILTIN_COST_MODEL = {
     "len": O(1), "range": O(1), "print": O(1), "abs": O(1), "round": O(1),
     "int": O(1), "float": O(1), "bool": O(1), "enumerate": O(1), "zip": O(1),
-    "reversed": O(1), "next": O(1), "iter": O(1), "hash": O(1), "ord": O(1),
-    "chr": O(1), "id": O(1), "repr": O(1),
+    "reversed": O(1), "next": O(1), "iter": O(1), "anext": O(1), "aiter": O(1),
+    "hash": O(1), "ord": O(1), "chr": O(1), "id": O(1), "repr": O(1),
     "min": O(n), "max": O(n), "sum": O(n), "all": O(n), "any": O(n),
     "list": O(n), "dict": O(n), "set": O(n), "tuple": O(n),
     "sorted": O(n log n)
@@ -314,6 +314,15 @@ BUILTIN_METHOD_COST_MODEL = {
    $$\text{Cost} = n \times O(k)$$
    *(e.g. an $O(n)$ helper called inside an $O(n)$ loop results in $O(n^2)$).*
 3. **Unresolved External Calls**: When a function invokes an unresolvable external function or unknown dynamic method without a cost model, the cost composer records an `UnresolvedCostItem` and downgrades completeness.
+4. **Deferred Callee Bodies**: Calling a generator, coroutine or async-generator function does not run its body. `CostComposer._resolve_call_site_cost()` charges only the eagerly evaluated call arguments until the body is driven:
+
+   | Callee `func_type` | Body charged when the call site is | Otherwise |
+   |---|---|---|
+   | `"generator"` | consumed: the iterable of `for`, an eager list/set/dict comprehension, or the argument of `list`, `set`, `tuple`, `sum`, `iter`, `next`, `sorted`, `enumerate`, `zip` | $O(1)$ object creation plus argument cost |
+   | `"async_function"` | directly awaited (`await f(...)`) | $O(1)$ coroutine creation plus argument cost |
+   | `"async_generator"` | advanced: the iterable of `async for`, an eager async list/set/dict comprehension, or the argument of `anext` | $O(1)$ object creation plus argument cost |
+
+   A generator expression (sync or async) is lazy and does not consume its iterable. When an async generator is consumed through `async for` or an async comprehension, the stream cardinality cannot be proven statically, so the consumer keeps the `Unknown` bound and `PARTIAL` status described in §9. A single `next()`/`anext()` advancement is charged with the full body cost as a conservative upper bound. Regression tests: `test_async_generator_deferred_execution.py`.
 
 ---
 

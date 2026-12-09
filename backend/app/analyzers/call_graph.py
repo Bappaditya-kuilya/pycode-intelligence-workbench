@@ -388,11 +388,17 @@ class CallGraph:
                     if isinstance(direct_p, (ast.For, ast.AsyncFor)) and direct_p.iter is node:
                         is_consumed = True
                     elif isinstance(direct_p, ast.Call) and isinstance(direct_p.func, ast.Name):
-                        if direct_p.func.id in ("list", "set", "tuple", "sum", "iter", "next", "sorted", "enumerate", "zip"):
+                        if direct_p.func.id in ("list", "set", "tuple", "sum", "iter", "next", "anext", "sorted", "enumerate", "zip"):
                             is_consumed = True
-                for p in parent_stack[:-1]:
-                    if isinstance(p, ast.comprehension) and p.iter is node:
-                        is_consumed = True
+                    elif isinstance(direct_p, (ast.ListComp, ast.SetComp, ast.DictComp)):
+                        # ast.comprehension nodes are never pushed onto parent_stack
+                        # (_visit_comprehension_construct visits gen.iter directly), so
+                        # the owning comprehension expression is the direct parent.
+                        # List/set/dict comprehensions (sync or async) drain their
+                        # iterables eagerly. A generator expression is lazy and does
+                        # not advance its iterable, so it is deliberately excluded.
+                        if any(gen.iter is node for gen in direct_p.generators):
+                            is_consumed = True
 
                 is_builtin = bool(
                     (unresolved_reason and unresolved_reason.startswith("builtin:"))
