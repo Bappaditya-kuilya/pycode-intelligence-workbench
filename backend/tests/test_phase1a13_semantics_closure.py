@@ -2933,3 +2933,447 @@ def recurse_exclusive(n):
     assert res_excl.space_complexity == "O(n²)"
 
 
+# ==============================================================================
+# 19. MATERIALIZING CONSTRUCTORS IN COMPREHENSIONS (Issue #122)
+# ==============================================================================
+
+
+def test_148_list_range_n_in_comprehension_is_quadratic(analyzer: ComplexityAnalyzer):
+    """Test 148: Issue #122 - Materializing list(range(n)) inside an input-sized
+    comprehension allocates O(n) elements per outer iteration, yielding O(n²) space
+    and a 2D Matrix / Grid allocation record.
+    """
+    code = """
+def build_rows(n):
+    return [list(range(n)) for _ in range(n)]
+
+
+def build_dict_rows(n):
+    return {i: list(range(n)) for i in range(n)}
+
+
+def build_gen_rows(n):
+    return [list(i for i in range(n)) for _ in range(n)]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+
+    for name in ("build_rows", "build_dict_rows", "build_gen_rows"):
+        assert fa[name]["space_complexity"] == "O(n²)", name
+        assert fa[name]["time_complexity"] == "O(n²)", name
+        assert _allocation_kinds(code, name) == [("2D Matrix / Grid", "O(n²)")], name
+
+    # Verify space_breakdown directly on single-function analysis
+    single = analyzer.analyze(ast.parse("def build_rows(n):\n    return [list(range(n)) for _ in range(n)]\n"))
+    assert single.space_complexity == "O(n²)"
+    assert single.space_breakdown.auxiliary == "O(n²)"
+    assert single.space_breakdown.peak_live_heap == "O(n²)"
+    assert single.space_breakdown.total_retained == "O(n²)"
+
+
+def test_149_collection_constructors_over_row_are_quadratic(analyzer: ComplexityAnalyzer):
+    """Test 149: Issue #122 - Statically modeled materializing constructors
+    (list(row), set(row), tuple(row), dict(zip(a, b))) inside input-sized
+    comprehensions allocate input-sized inner collections (O(n²)).
+    """
+    code = """
+def copy_lists(rows):
+    return [list(row) for row in rows]
+
+
+def copy_sets(rows):
+    return [set(row) for row in rows]
+
+
+def copy_tuples(rows):
+    return {tuple(row) for row in rows}
+
+
+def copy_dicts(pairs):
+    return [dict(zip(keys, vals)) for keys, vals in pairs]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+
+    for name in ("copy_lists", "copy_sets", "copy_tuples", "copy_dicts"):
+        assert fa[name]["space_complexity"] == "O(n²)", name
+        assert fa[name]["time_complexity"] == "O(n²)", name
+        assert _allocation_kinds(code, name) == [("2D Matrix / Grid", "O(n²)")], name
+
+
+def test_150_nested_comprehensions_and_constructor_dimensions(analyzer: ComplexityAnalyzer):
+    """Test 150: Issue #122 - Nested comprehensions and combinations of constant
+    outer bounds with input-sized constructors preserve exact allocation dimensions.
+    """
+    code = """
+def matrix_comp(n):
+    return [[0 for _ in range(n)] for _ in range(n)]
+
+
+def fixed_mid_with_dynamic_ctor(n):
+    return [[list(range(n)) for _ in range(10)] for _ in range(n)]
+
+
+def fixed_outer_with_dynamic_ctor(n):
+    return [list(range(n)) for _ in range(10)]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+
+    assert fa["matrix_comp"]["space_complexity"] == "O(n²)"
+    assert _allocation_kinds(code, "matrix_comp") == [("2D Matrix / Grid", "O(n²)")]
+
+    assert fa["fixed_mid_with_dynamic_ctor"]["space_complexity"] == "O(n²)"
+    assert _allocation_kinds(code, "fixed_mid_with_dynamic_ctor") == [("2D Matrix / Grid", "O(n²)")]
+
+    assert fa["fixed_outer_with_dynamic_ctor"]["space_complexity"] == "O(n)"
+    assert _allocation_kinds(code, "fixed_outer_with_dynamic_ctor") == [("1D List Comprehension", "O(n)")]
+
+
+def test_151_scalar_and_lazy_constructors_remain_linear(analyzer: ComplexityAnalyzer):
+    """Test 151: Issue #122 - Scalar constructors (int(i), float(i), bool(i), etc.)
+    and lazy iterators (range(n), enumerate(row), zip(a, b)) do not produce
+    false quadratic space complexity inside comprehensions.
+    """
+    code = """
+def build_ints(n):
+    return [int(i) for i in range(n)]
+
+
+def build_floats(n):
+    return [float(i) for i in range(n)]
+
+
+def build_bools(n):
+    return [bool(i) for i in range(n)]
+
+
+def build_ords(chars):
+    return [ord(c) for c in chars]
+
+
+def build_ranges(n):
+    return [range(n) for _ in range(n)]
+
+
+def build_enums(rows):
+    return [enumerate(row) for row in rows]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+
+    for name in ("build_ints", "build_floats", "build_bools", "build_ords", "build_ranges", "build_enums"):
+        assert fa[name]["space_complexity"] == "O(n)", name
+        assert fa[name]["time_complexity"] == "O(n)", name
+        assert _allocation_kinds(code, name) == [("1D List Comprehension", "O(n)")], name
+
+    single = analyzer.analyze(ast.parse("def build_scalars(n):\n    return [int(i) for i in range(n)]\n"))
+    assert single.space_complexity == "O(n)"
+    assert single.space_breakdown.auxiliary == "O(n)"
+    assert single.space_breakdown.total_retained == "O(n)"
+
+
+def test_152_unknown_user_defined_calls_preserve_uncertainty(analyzer: ComplexityAnalyzer):
+    """Test 152: Issue #122 - Unknown user-defined calls inside comprehensions
+    (directly or wrapped in a constructor) do not invent O(n²) allocations and
+    are not falsely classified as proven O(1); uncertainty is preserved via
+    PARTIAL status, LOW confidence, and unresolved_costs.
+    """
+    code_direct = """
+def call_unknown(rows):
+    return [custom_row(r) for r in rows]
+    """
+    res_direct = analyzer.analyze(ast.parse(code_direct))
+    assert res_direct.space_complexity == "O(n)"
+    assert res_direct.space_complexity != "O(1)"
+    assert res_direct.space_complexity != "O(n²)"
+    assert res_direct.time_complexity.startswith("Unknown")
+    assert res_direct.analysis_status == "PARTIAL"
+    assert res_direct.analysis_complete is False
+    assert res_direct.cost_model_complete is False
+    assert res_direct.confidence == "LOW"
+    assert any(u["operation"] == "custom_row" for u in res_direct.unresolved_costs)
+    assert _allocation_kinds(code_direct, "call_unknown") == [("1D List Comprehension", "O(n)")]
+
+    code_wrapped = """
+def call_wrapped(rows):
+    return [list(custom_row(r)) for r in rows]
+    """
+    res_wrapped = analyzer.analyze(ast.parse(code_wrapped))
+    assert res_wrapped.space_complexity == "O(n)"
+    assert res_wrapped.space_complexity != "O(n²)"
+    assert res_wrapped.time_complexity.startswith("Unknown")
+    assert res_wrapped.analysis_status == "PARTIAL"
+    assert res_wrapped.analysis_complete is False
+    assert res_wrapped.cost_model_complete is False
+    assert res_wrapped.confidence == "LOW"
+    assert any(u["operation"] == "custom_row" for u in res_wrapped.unresolved_costs)
+    assert _allocation_kinds(code_wrapped, "call_wrapped") == [("1D List Comprehension", "O(n)")]
+
+    code_shadowed = """
+def shadowed_ctor(n):
+    list = custom_fn
+    return [list(range(n)) for _ in range(n)]
+    """
+    assert _allocation_kinds(code_shadowed, "shadowed_ctor") == [("1D List Comprehension", "O(n)")]
+
+
+def test_153_fixed_size_constructors_stay_non_quadratic_and_constant_standalone(analyzer: ComplexityAnalyzer):
+    """Test 153: Issue #122 - Fixed-size inner constructors inside input-sized
+    comprehensions remain 1D O(n) allocations, and standalone fixed-size
+    constructors evaluate in O(1).
+    """
+    code = """
+def fixed_range(n):
+    return [list(range(10)) for _ in range(n)]
+
+
+def fixed_literal_set(n):
+    return [set([1, 2, 3]) for _ in range(n)]
+
+
+def fixed_empty(n):
+    return [list() for _ in range(n)]
+
+
+def fixed_slice_ctor(rows):
+    return [tuple(row[:5]) for row in rows]
+
+
+def fixed_gen_ctor(n):
+    return [list(i for i in range(10)) for _ in range(n)]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+
+    for name in (
+        "fixed_range",
+        "fixed_literal_set",
+        "fixed_empty",
+        "fixed_slice_ctor",
+        "fixed_gen_ctor",
+    ):
+        assert fa[name]["space_complexity"] == "O(n)", name
+        assert fa[name]["time_complexity"] == "O(n)", name
+        assert _allocation_kinds(code, name) == [("1D List Comprehension", "O(n)")], name
+
+    standalone = analyzer.analyze(ast.parse("def make_fixed():\n    return list(range(10))\n"))
+    assert standalone.space_complexity == "O(1)"
+    assert standalone.time_complexity == "O(1)"
+
+
+def test_154_starred_unpacking_in_constructors_and_zip(analyzer: ComplexityAnalyzer):
+    """Test 154: Issue #122 - Starred sequence literals like *[row] and *[row, row]
+    unpack dynamic elements rather than constant outer-literal lengths, while
+    genuinely constant unpacked arguments remain 1D O(n).
+    """
+    code = """
+def starred_list_row(rows):
+    return [list(*[row]) for row in rows]
+
+
+def starred_zip_rows(rows):
+    return [list(zip(*[row, row])) for row in rows]
+
+
+def starred_const_list(n):
+    return [list(*[[1, 2, 3]]) for _ in range(n)]
+
+
+def starred_zip_const_bound(rows):
+    return [list(zip(*[[1, 2], row])) for row in rows]
+
+
+def starred_zip_all_const(n):
+    return [list(zip(*[[1, 2], [3, 4]])) for _ in range(n)]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+
+    for name in ("starred_list_row", "starred_zip_rows"):
+        assert fa[name]["space_complexity"] == "O(n²)", name
+        assert fa[name]["time_complexity"] == "O(n²)", name
+        assert fa[name]["analysis_status"] == "COMPLETE", name
+        assert _allocation_kinds(code, name) == [("2D Matrix / Grid", "O(n²)")], name
+
+    for name in ("starred_const_list", "starred_zip_const_bound", "starred_zip_all_const"):
+        assert fa[name]["space_complexity"] == "O(n)", name
+        assert fa[name]["time_complexity"] == "O(n)", name
+        assert fa[name]["analysis_status"] == "COMPLETE", name
+        assert _allocation_kinds(code, name) == [("1D List Comprehension", "O(n)")], name
+
+    single_dyn = analyzer.analyze(ast.parse("def f(rows):\n    return [list(*[row]) for row in rows]\n"))
+    assert single_dyn.space_breakdown.auxiliary == "O(n²)"
+    assert single_dyn.space_breakdown.total_retained == "O(n²)"
+
+
+def test_155_slices_of_constant_vs_dynamic_collections_in_constructors(analyzer: ComplexityAnalyzer):
+    """Test 155: Issue #122 - Full/stepped slices over constant-sized literals
+    remain constant-sized inner allocations (O(n)), while dynamic slices over
+    input-sized collections remain quadratic (O(n²)).
+    """
+    code = """
+def slice_const_list(n):
+    return [list([1, 2, 3][:]) for _ in range(n)]
+
+
+def slice_const_str(n):
+    return [set("abcdef"[::2]) for _ in range(n)]
+
+
+def slice_const_range(n):
+    return [list(range(10)[:]) for _ in range(n)]
+
+
+def slice_dynamic_full(rows):
+    return [list(row[:]) for row in rows]
+
+
+def slice_dynamic_prefix(rows, n):
+    return [set(row[:n]) for row in rows]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+
+    for name in ("slice_const_list", "slice_const_str", "slice_const_range"):
+        assert fa[name]["space_complexity"] == "O(n)", name
+        assert fa[name]["time_complexity"] == "O(n)", name
+        assert _allocation_kinds(code, name) == [("1D List Comprehension", "O(n)")], name
+
+    for name in ("slice_dynamic_full", "slice_dynamic_prefix"):
+        assert fa[name]["space_complexity"] == "O(n²)", name
+        assert fa[name]["time_complexity"] == "O(n²)", name
+        assert _allocation_kinds(code, name) == [("2D Matrix / Grid", "O(n²)")], name
+
+    single_const = analyzer.analyze(ast.parse("def f(n):\n    return [list([1, 2, 3][:]) for _ in range(n)]\n"))
+    assert single_const.space_breakdown.auxiliary == "O(n)"
+    assert single_const.space_breakdown.total_retained == "O(n)"
+
+
+def test_156_shadowed_builtin_constructors_across_scopes(analyzer: ComplexityAnalyzer):
+    """Test 156: Issue #122 - Comprehension-target shadowing, walrus bindings,
+    and enclosing-function bindings prevent treating rebound names as built-in
+    constructors, while comprehension targets do not leak outside their scope and
+    class attributes do not shadow method scopes.
+    """
+    code_comp_target = """
+def f_comp_target(funcs, n):
+    return [list(range(n)) for list in funcs]
+    """
+    res_comp = analyzer.analyze(ast.parse(code_comp_target))
+    assert res_comp.space_complexity == "O(n)"
+    assert res_comp.space_breakdown.auxiliary == "O(n)"
+    assert _allocation_kinds(code_comp_target, "f_comp_target") == [("1D List Comprehension", "O(n)")]
+
+    code_no_leak = """
+def f_no_leak(funcs, n):
+    a = [list(range(n)) for list in funcs]
+    b = [list(range(n)) for _ in range(n)]
+    return a, b
+    """
+    res_no_leak = analyzer.analyze(ast.parse(code_no_leak))
+    assert res_no_leak.space_complexity == "O(n²)"
+    assert _allocation_kinds(code_no_leak, "f_no_leak") == [
+        ("1D List Comprehension", "O(n)"),
+        ("2D Matrix / Grid", "O(n²)"),
+    ]
+
+    code_nested_comp_shadow = """
+def f_nested_shadow(funcs, n):
+    return [[list(range(n)) for _ in range(10)] for list in funcs]
+    """
+    res_nested_shadow = analyzer.analyze(ast.parse(code_nested_comp_shadow))
+    assert res_nested_shadow.space_complexity == "O(n)"
+    assert _allocation_kinds(code_nested_comp_shadow, "f_nested_shadow") == [
+        ("1D List Comprehension", "O(n)"),
+        ("1D List Comprehension", "O(n)"),
+    ]
+
+    code_walrus = """
+def f_walrus(n):
+    x = (list := custom_fn)
+    return [list(range(n)) for _ in range(n)]
+    """
+    res_walrus = analyzer.analyze(ast.parse(code_walrus))
+    assert res_walrus.space_complexity == "O(n)"
+    assert res_walrus.space_breakdown.auxiliary == "O(n)"
+    assert _allocation_kinds(code_walrus, "f_walrus") == [("1D List Comprehension", "O(n)")]
+
+    code_walrus_in_comp = """
+def f_walrus_in_comp(n):
+    return [(list := custom_fn(i)) for i in range(n)]
+    """
+    res_walrus_comp = analyzer.analyze(ast.parse(code_walrus_in_comp))
+    assert res_walrus_comp.space_complexity == "O(n)"
+    assert res_walrus_comp.analysis_status == "PARTIAL"
+    assert res_walrus_comp.confidence == "LOW"
+    assert any(u["operation"] == "custom_fn" for u in res_walrus_comp.unresolved_costs)
+    assert _allocation_kinds(code_walrus_in_comp, "f_walrus_in_comp") == [("1D List Comprehension", "O(n)")]
+
+    code_enclosing = """
+def outer(n):
+    list = custom_fn
+    def inner(m):
+        return [list(range(m)) for _ in range(m)]
+    return inner(n)
+    """
+    tree_enc = ast.parse(code_enclosing)
+    res_enc = analyzer.analyze(tree_enc)
+    fa_enc = {f["name"]: f for f in res_enc.function_analyses}
+    assert fa_enc["inner"]["space_complexity"] == "O(n)"
+    assert fa_enc["outer"]["space_complexity"] == "O(n)"
+    assert res_enc.space_complexity == "O(n)"
+    assert res_enc.space_breakdown.peak_live_heap == "O(n)"
+
+    code_class_attr = """
+def outer(n):
+    class Box:
+        list = custom_fn
+        def method(self, m):
+            return [list(range(m)) for _ in range(m)]
+    return Box().method(n)
+    """
+    tree_cls = ast.parse(code_class_attr)
+    res_cls = analyzer.analyze(tree_cls)
+    fa_cls = {f["name"]: f for f in res_cls.function_analyses}
+    assert fa_cls["method"]["space_complexity"] == "O(n²)"
+    assert res_cls.space_complexity == "O(n²)"
+
+
+def test_157_dict_constructor_kwargs_and_dict_comp_keys(analyzer: ComplexityAnalyzer):
+    """Test 157: Issue #122 - Dictionary constructors with dynamic keyword/unpacked
+    values and dict comprehensions with input-sized keys allocate O(n²) space,
+    while unshadowed built-in constructors retain O(n²) matrix classification.
+    """
+    code = """
+def dict_kw_dynamic(n):
+    return [dict(a=list(range(n))) for _ in range(n)]
+
+
+def dict_unpack_dynamic(dicts):
+    return [dict(**d) for d in dicts]
+
+
+def dict_comp_key_dynamic(rows):
+    return {tuple(row): 1 for row in rows}
+
+
+def unshadowed_builtin_matrix(n):
+    return [list(range(n)) for _ in range(n)]
+    """
+    tree = ast.parse(code)
+    res = analyzer.analyze(tree)
+    fa = {f["name"]: f for f in res.function_analyses}
+
+    for name in ("dict_kw_dynamic", "dict_unpack_dynamic", "dict_comp_key_dynamic", "unshadowed_builtin_matrix"):
+        assert fa[name]["space_complexity"] == "O(n²)", name
+        assert fa[name]["time_complexity"] == "O(n²)", name
+        assert fa[name]["analysis_status"] == "COMPLETE", name
+        assert _allocation_kinds(code, name) == [("2D Matrix / Grid", "O(n²)")], name

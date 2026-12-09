@@ -72,7 +72,13 @@ class RecursionAnalyzer:
         if not recursive_calls:
             return None
 
-        param_names = [arg.arg for arg in func_node.args.args]
+        param_names = (
+            [arg.arg for arg in getattr(func_node.args, "posonlyargs", [])]
+            + [arg.arg for arg in func_node.args.args]
+            + ([func_node.args.vararg.arg] if func_node.args.vararg is not None else [])
+            + [arg.arg for arg in func_node.args.kwonlyargs]
+            + ([func_node.args.kwarg.arg] if func_node.args.kwarg is not None else [])
+        )
         total_call_sites = len(recursive_calls)
 
         # 2. Calculate worst-case branching factor along any single execution path
@@ -371,13 +377,25 @@ class RecursionAnalyzer:
                         for rc in rec_calls:
                             c_p1_mod = False
                             c_p2_mod = False
-                            if rc.args and len(rc.args) > 0:
-                                a0 = rc.args[0]
-                                if not (isinstance(a0, ast.Name) and a0.id == p1):
+                            mapped_arguments: Dict[str, List[ast.expr]] = {}
+
+                            for parameter_name, argument in self._iter_mapped_call_arguments(
+                                func_node, rc
+                            ):
+                                mapped_arguments.setdefault(parameter_name, []).append(argument)
+
+                            if p1 in mapped_arguments:
+                                if any(
+                                    not (isinstance(argument, ast.Name) and argument.id == p1)
+                                    for argument in mapped_arguments[p1]
+                                ):
                                     c_p1_mod = True
-                            if rc.args and len(rc.args) > 1:
-                                a1 = rc.args[1]
-                                if not (isinstance(a1, ast.Name) and a1.id == p2):
+
+                            if p2 in mapped_arguments:
+                                if any(
+                                    not (isinstance(argument, ast.Name) and argument.id == p2)
+                                    for argument in mapped_arguments[p2]
+                                ):
                                     c_p2_mod = True
 
                             if c_p1_mod:
@@ -449,7 +467,7 @@ class RecursionAnalyzer:
                             halving_vars.add(t.id)
 
         for call in recursive_calls:
-            for idx, arg in enumerate(call.args):
+            for _, arg in self._iter_mapped_call_arguments(func_node, call):
                 # Check for halving variable in argument (e.g. mid - 1, mid + 1, mid)
                 for n in ast.walk(arg):
                     if isinstance(n, ast.Name) and (n.id in halving_vars or "mid" in n.id.lower()):
@@ -491,7 +509,7 @@ class RecursionAnalyzer:
         # Check for multi-term decrement like fib(n-1) + fib(n-2) along the SAME execution path
         distinct_steps: Set[float] = set()
         for call in recursive_calls:
-            for arg in call.args:
+            for _, arg in self._iter_mapped_call_arguments(func_node, call):
                 if isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Sub):
                     if isinstance(arg.right, ast.Constant) and isinstance(arg.right.value, (int, float)):
                         distinct_steps.add(float(arg.right.value))
@@ -1359,3 +1377,146 @@ class RecursionAnalyzer:
             argument_payload_class,
             return_payload_class,
         )
+
+    def _iter_mapped_call_arguments(
+        self, func_node: ast.FunctionDef, call: ast.Call
+    ):
+        """Yield named and variadic argument expressions for a recursive call.
+
+        Named parameters retain their effective value. Multiple *args and **kwargs
+        values are yielded separately instead of overwriting one another.
+
+        Dynamic positional unpacking makes subsequent positional parameter mappings
+        ambiguous, so those mappings are deliberately skipped.
+        """
+        positional_params = (
+            list(getattr(func_node.args, "posonlyargs", []))
+            + list(func_node.args.args)
+        )
+        positional_names = [arg.arg for arg in positional_params]
+        poskw_names = [arg.arg for arg in func_node.args.args]
+        kwonly_names = [arg.arg for arg in func_node.args.kwonlyargs]
+        vararg_name = (
+            func_node.args.vararg.arg
+            if func_node.args.vararg is not None
+            else None
+        )
+        kwarg_name = (
+            func_node.args.kwarg.arg
+            if func_node.args.kwarg is not None
+            else None
+        )
+
+        effective: Dict[str, ast.expr] = {}
+        vararg_values: List[ast.expr] = []
+        kwarg_values: Dict[str, ast.expr] = {}
+        unknown_kwarg_values: List[ast.expr] = []
+
+        positional_index = 0
+        positional_mapping_uncertain = False
+
+        for arg in call.args:
+            if positional_mapping_uncertain:
+                continue
+
+            if isinstance(arg, ast.Starred):
+                unpacked = arg.value
+
+                if isinstance(unpacked, (ast.Tuple, ast.List)):
+                    for unpacked_arg in unpacked.elts:
+                        if positional_index < len(positional_names):
+                            effective[positional_names[positional_index]] = (
+                                unpacked_arg
+                            )
+                        elif vararg_name is not None:
+                            vararg_values.append(unpacked_arg)
+
+                        positional_index += 1
+                else:
+                    if positional_index < len(positional_names):
+                        # The expansion may fill any remaining positional
+                        # parameter, shifting all subsequent positional arguments.
+                        positional_mapping_uncertain = True
+                    elif vararg_name is not None:
+                        # All fixed positional parameters are already filled.
+                        vararg_values.append(unpacked)
+
+                continue
+
+            if positional_index < len(positional_names):
+                effective[positional_names[positional_index]] = arg
+            elif vararg_name is not None:
+                vararg_values.append(arg)
+
+            positional_index += 1
+
+        named_parameters = set(poskw_names) | set(kwonly_names)
+
+        def process_literal_dict(dictionary: ast.Dict) -> None:
+            for dict_key, dict_value in zip(
+                dictionary.keys, dictionary.values
+            ):
+                if dict_key is None:
+                    # An unknown dictionary expansion can overwrite any
+                    # named keyword parameter.
+                    for parameter_name in named_parameters:
+                        effective.pop(parameter_name, None)
+
+                    if kwarg_name is not None:
+                        unknown_kwarg_values.append(dict_value)
+                    continue
+
+                if (
+                    isinstance(dict_key, ast.Constant)
+                    and isinstance(dict_key.value, str)
+                ):
+                    parameter_name = dict_key.value
+
+                    if parameter_name in named_parameters:
+                        effective[parameter_name] = dict_value
+                    elif kwarg_name is not None:
+                        # A dictionary preserves the last value for duplicate
+                        # keys while retaining separate entries for distinct keys.
+                        kwarg_values[parameter_name] = dict_value
+                else:
+                    # Dynamic keys may resolve to any named parameter.
+                    for parameter_name in named_parameters:
+                        effective.pop(parameter_name, None)
+
+                    if kwarg_name is not None:
+                        unknown_kwarg_values.append(dict_value)
+
+        for keyword in call.keywords:
+            if keyword.arg is not None:
+                if (
+                    keyword.arg in poskw_names
+                    or keyword.arg in kwonly_names
+                ):
+                    effective[keyword.arg] = keyword.value
+                elif kwarg_name is not None:
+                    kwarg_values[keyword.arg] = keyword.value
+
+            elif isinstance(keyword.value, ast.Dict):
+                process_literal_dict(keyword.value)
+
+            else:
+                # Dynamic **mapping expressions may overwrite any named parameter.
+                for parameter_name in named_parameters:
+                    effective.pop(parameter_name, None)
+
+                if kwarg_name is not None:
+                    unknown_kwarg_values.append(keyword.value)
+
+        for parameter_name, argument in effective.items():
+            yield parameter_name, argument
+
+        if vararg_name is not None:
+            for argument in vararg_values:
+                yield vararg_name, argument
+
+        if kwarg_name is not None:
+            for argument in kwarg_values.values():
+                yield kwarg_name, argument
+
+            for argument in unknown_kwarg_values:
+                yield kwarg_name, argument
