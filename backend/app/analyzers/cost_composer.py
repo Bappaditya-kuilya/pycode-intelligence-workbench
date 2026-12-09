@@ -7,7 +7,13 @@ from app.analyzers.call_graph import CallGraph, CallSite, RecursionComponent
 from app.analyzers.loop_analyzer import LoopAnalyzer, LoopInfo
 from app.analyzers.recursion_analyzer import RecursionAnalyzer
 from app.analyzers.recurrence_solver import RecurrenceRelation, RecurrenceSolver
-from app.analyzers.operation_analyzer import OperationAnalyzer, OperationReport
+from app.analyzers.operation_analyzer import (
+    MATERIALIZING_COLLECTION_CONSTRUCTORS,
+    OperationAnalyzer,
+    OperationReport,
+    _scope_body,
+    is_constant_sized_materializing_call,
+)
 from app.schemas.analysis import SpaceBreakdown, RecurrenceInfo
 
 
@@ -956,6 +962,19 @@ class CostComposer:
 
         return ComplexityClass.unknown(f"unknown method '{method_name}'"), False, f"Unknown method '{method_name}' on '{receiver_name}'"
 
+    def _shadowed_names_for_caller(self, caller_id: str, call_node: Optional[ast.AST] = None) -> Set[str]:
+        caller_info = self.index.functions.get(caller_id)
+        if caller_info is None:
+            return set()
+        module_tree = self.index.module_func.node if self.index.module_func is not None else None
+        body, _ = _scope_body(caller_info.node)
+        return self.operation_analyzer.get_shadowed_names(
+            body,
+            tree=caller_info.node,
+            module_tree=module_tree,
+            target_node=call_node,
+        )
+
     def _resolve_builtin_function_cost(
         self, site: CallSite
     ) -> Tuple[ComplexityClass, bool, str]:
@@ -1170,6 +1189,17 @@ class CostComposer:
                 ComplexityClass.linearithmic(),
                 True,
                 "sorted() Timsort worst-case O(n log n) (assuming O(1) comparison cost for primitive elements; non-constant __lt__ scales total time as O(n log n * T_cmp))",
+            )
+
+        if (
+            fname in MATERIALIZING_COLLECTION_CONSTRUCTORS
+            and call is not None
+            and is_constant_sized_materializing_call(call, self._shadowed_names_for_caller(site.caller_id, call))
+        ):
+            return (
+                ComplexityClass.constant(),
+                True,
+                f"Built-in '{fname}()' on constant-sized iterable evaluates in O(1)",
             )
 
         if fname in BUILTIN_COST_MODEL:
