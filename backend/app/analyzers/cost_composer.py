@@ -31,6 +31,8 @@ BUILTIN_COST_MODEL: Dict[str, ComplexityClass] = {
     "reversed": ComplexityClass.constant(),
     "next": ComplexityClass.constant(),
     "iter": ComplexityClass.constant(),
+    "anext": ComplexityClass.constant(),
+    "aiter": ComplexityClass.constant(),
     "hash": ComplexityClass.constant(),
     "ord": ComplexityClass.constant(),
     "chr": ComplexityClass.constant(),
@@ -1220,6 +1222,17 @@ class CostComposer:
                     if arg_work > ComplexityClass.constant():
                         return arg_work, True, f"Generator '{site.callee_name}' unconsumed (body deferred), but call arguments evaluated in {arg_work.big_o}"
                     return ComplexityClass.constant(), True, f"Generator '{site.callee_name}' instantiated in O(1) without consumption (body execution deferred)"
+
+            # Check async-generator deferred execution: calling an async generator
+            # function only creates an async-generator object; its body runs when the
+            # object is advanced (async for, an eager async comprehension, anext()).
+            # Call arguments are still evaluated eagerly at the call site.
+            if callee_info and callee_info.is_async_generator:
+                arg_work, _, _ = self._evaluate_nested_call_args(site.call_node)
+                if not site.is_consumed_generator:
+                    if arg_work > ComplexityClass.constant():
+                        return arg_work, True, f"Async generator '{site.callee_name}' not advanced (body deferred), but call arguments evaluated in {arg_work.big_o}"
+                    return ComplexityClass.constant(), True, f"Async generator '{site.callee_name}' object created in O(1) without advancement (body execution deferred)"
 
             # Check coroutine unawaited creation: creating a coroutine object without awaiting it is O(1)
             # BUT its call arguments are evaluated eagerly at call site!

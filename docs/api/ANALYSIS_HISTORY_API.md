@@ -153,6 +153,22 @@ The response has no body.
 
 The delete endpoint looks up a CodeSubmission, not an AnalysisResult ID. Supply the submission_id returned by the analysis or history API.
 
+### Frontend usage
+
+The workbench calls this endpoint through `deleteHistoryItem()` in `frontend/lib/api.ts`. The helper resolves `"deleted"` for HTTP 204 and `"not_found"` for HTTP 404 (the `HistoryDeleteOutcome` type in `frontend/types/analysis.ts`), and throws an `Error` carrying the server `detail` for any other status or network failure.
+
+`frontend/components/HistoryDrawer.tsx` exposes it as a delete button on each history item:
+
+- The button stops event propagation, so it never triggers the item's restore (or compare-select) handler.
+- Deletion requires an inline confirmation that names the record (title, saved time, time complexity and the first eight characters of the submission ID). Focus moves to **Cancel**; **Escape** or **Cancel** closes it.
+- While the request is in flight both actions are disabled and the confirm button shows a pending state.
+- The item is removed from the drawer only after the API reports `"deleted"` or `"not_found"`. A `"not_found"` outcome is reported as "already deleted or no longer available" rather than as an error.
+- Any other failure keeps the item, shows the error inline and offers a retry.
+
+![History drawer delete confirmation](../assets/history-delete/history-delete-confirmation.png)
+
+Deletion in the UI does not imply per-user ownership. Any client that can reach the backend can delete any record; see the authentication and history authorization boundaries in `SECURITY.md`.
+
 
 ## 5. Response Schemas
 
