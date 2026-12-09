@@ -2,8 +2,21 @@
 
 import React, { useEffect, useState } from "react";
 import { HistoryItem, HistoryComparisonResponse } from "@/types/analysis";
-import { getHistory, compareHistory } from "@/lib/api";
-import { History, X, Clock, ArrowRight, RefreshCw, GitCompare, CheckSquare, Square } from "lucide-react";
+import { getHistory, compareHistory, deleteHistoryItem } from "@/lib/api";
+import {
+  History,
+  X,
+  Clock,
+  ArrowRight,
+  RefreshCw,
+  GitCompare,
+  CheckSquare,
+  Square,
+  Trash2,
+  Loader2,
+  CheckCircle2,
+  Info,
+} from "lucide-react";
 import { CompareModal } from "@/components/CompareModal";
 
 interface HistoryDrawerProps {
@@ -29,9 +42,25 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
   const [isComparing, setIsComparing] = useState(false);
   const [compareError, setCompareError] = useState<string | null>(null);
 
+  // Delete workflow state. A record leaves the list only after the API confirms it is gone.
+  const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<{ submissionId: string; message: string } | null>(null);
+  const [deleteNotice, setDeleteNotice] = useState<{ kind: "success" | "info"; message: string } | null>(null);
+  const deleteButtonRefs = React.useRef(new Map<string, HTMLButtonElement>());
+  const cancelDeleteButtonRef = React.useRef<HTMLButtonElement | null>(null);
+
+  // Move focus into the confirmation when it opens; Cancel is the safe default.
+  useEffect(() => {
+    if (confirmingDeleteId) {
+      cancelDeleteButtonRef.current?.focus();
+    }
+  }, [confirmingDeleteId]);
+
   const loadHistory = React.useCallback(async () => {
     setIsLoading(true);
     setError(null);
+    setDeleteNotice(null);
     try {
       const items = await getHistory();
       setHistoryItems(items);
@@ -78,6 +107,54 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
     }
   };
 
+  const handleClose = () => {
+    setConfirmingDeleteId(null);
+    setDeleteError(null);
+    setDeleteNotice(null);
+    onClose();
+  };
+
+  const openDeleteConfirmation = (submissionId: string) => {
+    setConfirmingDeleteId(submissionId);
+    setDeleteError(null);
+    setDeleteNotice(null);
+  };
+
+  const cancelDelete = (submissionId: string) => {
+    if (deletingId) return;
+    setConfirmingDeleteId(null);
+    setDeleteError(null);
+    deleteButtonRefs.current.get(submissionId)?.focus();
+  };
+
+  const removeFromDrawer = (submissionId: string) => {
+    setHistoryItems((items) => items.filter((entry) => entry.submission_id !== submissionId));
+    setSelectedIds((ids) => ids.filter((id) => id !== submissionId));
+  };
+
+  const confirmDelete = async (item: HistoryItem) => {
+    setDeletingId(item.submission_id);
+    setDeleteError(null);
+    try {
+      const outcome = await deleteHistoryItem(item.submission_id);
+      removeFromDrawer(item.submission_id);
+      setConfirmingDeleteId(null);
+      setDeleteNotice(
+        outcome === "deleted"
+          ? { kind: "success", message: `Deleted "${item.title}" from history.` }
+          : {
+              kind: "info",
+              message: `"${item.title}" was already deleted or is no longer available, so it was removed from the list.`,
+            }
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Failed to delete analysis record";
+      setDeleteError({ submissionId: item.submission_id, message: msg });
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   if (!isOpen) return null;
 
   return (
@@ -114,7 +191,7 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                 <RefreshCw className={`w-4 h-4 ${isLoading ? "animate-spin" : ""}`} />
               </button>
               <button
-                onClick={onClose}
+                onClick={handleClose}
                 className="p-1 text-zinc-400 hover:text-zinc-200 transition"
                 title="Close Drawer"
               >
@@ -163,6 +240,26 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
             </div>
           )}
 
+          {/* Delete outcome notice */}
+          <div role="status" aria-live="polite">
+            {deleteNotice && (
+              <div
+                className={`mt-3 p-2.5 rounded-lg border text-xs flex items-start gap-2 ${
+                  deleteNotice.kind === "success"
+                    ? "bg-emerald-500/10 border-emerald-500/20 text-emerald-300"
+                    : "bg-zinc-800/60 border-zinc-700 text-zinc-300"
+                }`}
+              >
+                {deleteNotice.kind === "success" ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 mt-px shrink-0" aria-hidden="true" />
+                ) : (
+                  <Info className="w-3.5 h-3.5 mt-px shrink-0" aria-hidden="true" />
+                )}
+                <span>{deleteNotice.message}</span>
+              </div>
+            )}
+          </div>
+
           {/* Content */}
           <div className="flex-1 overflow-y-auto py-3 space-y-2.5">
             {isLoading ? (
@@ -187,16 +284,24 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                 const isBase = selectedIds[0] === item.submission_id;
                 const isTarget = selectedIds[1] === item.submission_id;
                 const isSelected = isBase || isTarget;
+                const isConfirmingDelete = confirmingDeleteId === item.submission_id;
+                const isDeleting = deletingId === item.submission_id;
+                const rowDeleteError =
+                  deleteError?.submissionId === item.submission_id ? deleteError.message : null;
+                const confirmPanelId = `history-delete-confirm-${item.submission_id}`;
 
                 return (
                   <div
                     key={item.id}
+                    data-testid={`history-item-${item.submission_id}`}
                     onClick={() => {
+                      // An open delete confirmation owns the row until it is resolved.
+                      if (isConfirmingDelete) return;
                       if (isCompareMode) {
                         toggleSelectRun(item.submission_id);
                       } else {
                         onSelectSubmission(item.submission_id);
-                        onClose();
+                        handleClose();
                       }
                     }}
                     className={`p-3 bg-zinc-950/60 border rounded-lg cursor-pointer transition group relative ${
@@ -241,6 +346,26 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                         <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-800 text-zinc-300 border border-zinc-700/60">
                           {item.time_complexity}
                         </span>
+                        <button
+                          type="button"
+                          ref={(el) => {
+                            if (el) deleteButtonRefs.current.set(item.submission_id, el);
+                            else deleteButtonRefs.current.delete(item.submission_id);
+                          }}
+                          onClick={(event) => {
+                            // Never let the delete control trigger the row's restore/select handler.
+                            event.stopPropagation();
+                            openDeleteConfirmation(item.submission_id);
+                          }}
+                          disabled={deletingId !== null}
+                          aria-label={`Delete analysis "${item.title}"`}
+                          aria-expanded={isConfirmingDelete}
+                          aria-controls={isConfirmingDelete ? confirmPanelId : undefined}
+                          title="Delete analysis"
+                          className="p-1 rounded text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-rose-400 disabled:opacity-40 disabled:hover:text-zinc-500 disabled:hover:bg-transparent transition"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
                       </div>
                     </div>
 
@@ -266,6 +391,67 @@ export const HistoryDrawer: React.FC<HistoryDrawerProps> = ({
                         </div>
                       )}
                     </div>
+
+                    {isConfirmingDelete && (
+                      <div
+                        id={confirmPanelId}
+                        role="group"
+                        aria-labelledby={`${confirmPanelId}-title`}
+                        aria-describedby={`${confirmPanelId}-description`}
+                        onClick={(event) => event.stopPropagation()}
+                        onKeyDown={(event) => {
+                          event.stopPropagation();
+                          if (event.key === "Escape") cancelDelete(item.submission_id);
+                        }}
+                        className="mt-2.5 p-2.5 rounded-md border border-rose-500/30 bg-rose-950/20 cursor-default"
+                      >
+                        <p id={`${confirmPanelId}-title`} className="text-xs font-medium text-rose-200">
+                          Delete &ldquo;{item.title}&rdquo;?
+                        </p>
+                        <p
+                          id={`${confirmPanelId}-description`}
+                          className="text-[11px] text-zinc-400 mt-1 leading-relaxed"
+                        >
+                          Saved {new Date(item.created_at).toLocaleString()} &middot; {item.time_complexity} &middot; ID{" "}
+                          <span className="font-mono">{item.submission_id.slice(0, 8)}</span>. This permanently removes
+                          the record from the backend history and cannot be undone.
+                        </p>
+                        {rowDeleteError && (
+                          <p role="alert" className="mt-2 text-[11px] text-rose-300">
+                            Could not delete this record: {rowDeleteError}. The record was kept; you can retry.
+                          </p>
+                        )}
+                        <div className="flex items-center justify-end gap-2 mt-2.5">
+                          <button
+                            type="button"
+                            ref={cancelDeleteButtonRef}
+                            onClick={() => cancelDelete(item.submission_id)}
+                            disabled={isDeleting}
+                            className="px-2.5 py-1 text-xs rounded border border-zinc-700 text-zinc-300 hover:text-zinc-100 hover:border-zinc-600 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-zinc-400 disabled:opacity-40 transition"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void confirmDelete(item)}
+                            disabled={isDeleting}
+                            className="px-2.5 py-1 text-xs font-medium rounded bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-rose-300 disabled:opacity-60 disabled:hover:bg-rose-600 transition"
+                          >
+                            {isDeleting ? (
+                              <>
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" aria-hidden="true" />
+                                <span>Deleting...</span>
+                              </>
+                            ) : (
+                              <>
+                                <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                <span>{rowDeleteError ? "Retry delete" : "Delete"}</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })
