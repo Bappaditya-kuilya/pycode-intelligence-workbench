@@ -331,6 +331,128 @@ def run(n):
     assert res.time_complexity.startswith("Unknown")
 
 
+def test_nested_polynomial_subtraction_range(analyzer, parser):
+    """range(n * n - n) -> O(n²) (nested polynomial subtraction keeps quadratic growth)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n * n - n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n²)"
+    assert res.confidence == "HIGH"
+
+
+def test_nested_polynomial_sum_range(analyzer, parser):
+    """range(n * n + n) -> O(n²) (multiplication's growth must be preserved)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n * n + n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n²)"
+    assert res.confidence == "HIGH"
+
+
+def test_unsupported_subtraction_two_symbols_range(analyzer, parser):
+    """range(n - m) -> Unknown (subtraction of two symbols is not classifiable)"""
+    code = """
+def run(n, m):
+    count = 0
+    for _ in range(n - m):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
+def test_unsupported_modulo_range(analyzer, parser):
+    """range(n % m) -> Unknown (modulo is unsupported)"""
+    code = """
+def run(n, m):
+    count = 0
+    for _ in range(n % m):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
+def test_unsupported_bitshift_range(analyzer, parser):
+    """range(n << 1) -> Unknown (bit-shift is unsupported)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n << 1):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
+def test_linear_subtraction_constant_guard(analyzer, parser):
+    """range(n - 1) -> O(n) (constant subtraction stays linear)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n - 1):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n)"
+
+
+def test_linear_len_call_arithmetic_guard(analyzer, parser):
+    """range(len(a) + 1) -> O(n) (len() call inside arithmetic stays linear)"""
+    code = """
+def run(a):
+    count = 0
+    for _ in range(len(a) + 1):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n)"
+
+
+def test_constant_multiplier_guard(analyzer, parser):
+    """range(2 * n) -> O(n) (constant multiplier stays linear)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(2 * n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n)"
+
+
 def test_syntax_error_handling(parser):
     invalid_code = "def broken_func(:\n    return 42"
     tree, err = parser.parse_code(invalid_code)

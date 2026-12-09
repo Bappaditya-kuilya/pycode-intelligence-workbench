@@ -305,81 +305,13 @@ class LoopAnalyzer:
                         1.0,
                     )
 
-                # Preserve polynomial / multivariate growth directly:
-                # range(n + m) -> O(n+m), range(n * n) -> O(n²),
-                # range(n * m) -> O(n*m), range(n ** k) -> O(n^k)
+                # Classify range() stop expressions recursively so nested
+                # arithmetic keeps its growth class: range(n * n - n) -> O(n²).
+                # Unclassifiable arithmetic reports explicit Unknown instead of
+                # silently degrading to O(n).
                 if isinstance(stop_arg, ast.BinOp):
-                    if isinstance(stop_arg.op, ast.Add):
-                        left_sym = self._extract_symbol(stop_arg.left)
-                        right_sym = self._extract_symbol(stop_arg.right)
-                        if left_sym != "constant" and right_sym != "constant":
-                            return (
-                                f"{left_sym}+{right_sym}",
-                                f"O({left_sym}+{right_sym})",
-                                f"Range bounded by sum ({left_sym} + {right_sym}).",
-                                iterable_str,
-                                False,
-                                1.0,
-                            )
-                    if isinstance(stop_arg.op, ast.Mult):
-                        left_sym = self._extract_symbol(stop_arg.left)
-                        right_sym = self._extract_symbol(stop_arg.right)
-                        if left_sym != "constant" and right_sym != "constant":
-                            if left_sym == right_sym:
-                                return (
-                                    left_sym,
-                                    f"O({left_sym}²)",
-                                    f"Range bounded by square ({left_sym} * {left_sym}).",
-                                    iterable_str,
-                                    False,
-                                    2.0,
-                                )
-                            return (
-                                f"{left_sym}*{right_sym}",
-                                f"O({left_sym}*{right_sym})",
-                                f"Range bounded by product ({left_sym} * {right_sym}).",
-                                iterable_str,
-                                False,
-                                1.0,
-                            )
-                    if isinstance(stop_arg.op, ast.Pow):
-                        if isinstance(stop_arg.left, ast.Name) and isinstance(
-                            stop_arg.right, ast.Constant
-                        ):
-                            exp_val = stop_arg.right.value
-                            if isinstance(exp_val, (int, float)):
-                                base = stop_arg.left.id
-                                if exp_val == 0:
-                                    return (
-                                        "constant",
-                                        "O(1)",
-                                        f"Range bounded by power ({base} ** 0 = 1, constant bound).",
-                                        iterable_str,
-                                        False,
-                                        0.0,
-                                    )
-                                if exp_val > 0:
-                                    exp_str = (
-                                        int(exp_val) if float(exp_val).is_integer() else exp_val
-                                    )
-                                    return (
-                                        base,
-                                        f"O({base}^{exp_str})",
-                                        f"Range bounded by power ({base} ** {exp_val}).",
-                                        iterable_str,
-                                        False,
-                                        float(exp_val),
-                                    )
-                        if not isinstance(stop_arg.right, ast.Constant):
-                            return (
-                                "unknown",
-                                "Unknown",
-                                f"Range bound '{iterable_str}' has a variable exponent; growth cannot be classified statically.",
-                                iterable_str,
-                                False,
-                                1.0,
-                            )
-                    if isinstance(stop_arg.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                    classified = self._classify_stop_expr(stop_arg)
+                    if classified is None:
                         return (
                             "unknown",
                             "Unknown",
@@ -388,7 +320,17 @@ class LoopAnalyzer:
                             False,
                             1.0,
                         )
+                    expr, big_o, degree = classified
+                    if degree > 1:
+                        reasoning = f"Range bounded by polynomial growth ({expr})."
+                    elif "+" in expr or "*" in expr:
+                        reasoning = f"Range bounded by multi-variable expression ({expr})."
+                    else:
+                        reasoning = f"Range loop running {expr} times."
+                    return (expr, big_o, reasoning, iterable_str, False, degree)
 
+                # Non-arithmetic range() stop (range(k), range(len(arr))):
+                # preserve the original symbolic linear fallback.
                 symbol = self._extract_symbol(stop_arg)
                 return symbol, "O(n)", f"Range loop running {symbol} times.", iterable_str, False, 1.0
 
@@ -403,6 +345,96 @@ class LoopAnalyzer:
             return "constant", "O(1)", "Iterating over constant collection.", iterable_str, False, 0.0
 
         return "n", "O(n)", f"Iterating over elements of collection '{symbol}'.", iterable_str, False, 1.0
+
+    def _classify_stop_expr(self, node: ast.AST) -> Optional[Tuple[str, str, float]]:
+        """Return (bound_symbol, big_o, dependent_degree) or None if growth cannot be established."""
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool):
+                return None
+            if isinstance(node.value, (int, float)):
+                return ("constant", "O(1)", 0.0)
+            return None
+
+        if isinstance(node, ast.Name):
+            return (node.id, f"O({node.id})", 1.0)
+
+        if isinstance(node, ast.Call):
+            return (self._extract_symbol(node), "O(n)", 1.0)
+
+        if not isinstance(node, ast.BinOp):
+            return None
+
+        left = self._classify_stop_expr(node.left)
+        right = self._classify_stop_expr(node.right)
+        if left is None or right is None:
+            return None
+        l_expr, _, l_deg = left
+        r_expr, _, r_deg = right
+
+        if isinstance(node.op, ast.Add):
+            if l_deg > r_deg:
+                return left
+            if r_deg > l_deg:
+                return right
+            if l_expr == r_expr:
+                return left
+            if l_deg == 1.0:
+                return (f"{l_expr}+{r_expr}", f"O({l_expr}+{r_expr})", 1.0)
+            return None
+
+        if isinstance(node.op, ast.Sub):
+            if l_deg != r_deg:
+                return left if l_deg > r_deg else right
+            if l_expr == r_expr:
+                return ("constant", "O(1)", 0.0)
+            return None
+
+        if isinstance(node.op, ast.Mult):
+            if l_deg == 0.0:
+                return right
+            if r_deg == 0.0:
+                return left
+            if l_expr == r_expr:
+                # Only bare symbols carry a polynomial degree through the
+                # bound_symbol contract (n*n -> "n" degree 2). Combined
+                # expressions such as (n+m)*(n+m) are not representable.
+                if not l_expr.isidentifier():
+                    return None
+                degree = l_deg + r_deg
+                if degree == 2:
+                    big_o = f"O({l_expr}²)"
+                elif degree == 3:
+                    big_o = f"O({l_expr}³)"
+                else:
+                    exp = int(degree) if float(degree).is_integer() else degree
+                    big_o = f"O({l_expr}^{exp})"
+                return (l_expr, big_o, degree)
+            if (
+                l_deg == 1.0
+                and r_deg == 1.0
+                and l_expr.isidentifier()
+                and r_expr.isidentifier()
+            ):
+                return (f"{l_expr}*{r_expr}", f"O({l_expr}*{r_expr})", 1.0)
+            return None
+
+        if isinstance(node.op, ast.Pow):
+            if not isinstance(node.left, ast.Name) or not isinstance(node.right, ast.Constant):
+                return None
+            exp_val = node.right.value
+            if isinstance(exp_val, bool) or not isinstance(exp_val, (int, float)):
+                return None
+            base = node.left.id
+            if exp_val == 0:
+                return ("constant", "O(1)", 0.0)
+            if exp_val < 0:
+                return None
+            exp_str = int(exp_val) if float(exp_val).is_integer() else exp_val
+            return (base, f"O({base}^{exp_str})", float(exp_val))
+
+        # Division / floor-division / modulo and every other operator (bitwise
+        # ops, shifts, ...) cannot be classified statically.
+        return None
 
     def _check_outer_var_dependence(self, node: ast.AST, outer_vars: List[str]) -> Tuple[Optional[str], float]:
         """Detects if a loop bound depends on an outer loop variable, and at what polynomial power."""
