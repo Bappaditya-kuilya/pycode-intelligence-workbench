@@ -13,6 +13,7 @@ CFGBlockType = Literal[
     "raise_block",
     "except_handler",
     "finally_block",
+    "yield_suspension",
     "exit",
 ]
 
@@ -30,6 +31,8 @@ CFGEdgeType = Literal[
     "raise",
     "except_dispatch",
     "finally_cleanup",
+    "yield_suspend",
+    "yield_resume",
 ]
 
 
@@ -476,6 +479,33 @@ class CFGBuilder:
         ):
             return None
 
+        # Short-circuit expressions containing yields need conditional
+        # suspension paths, which embedded-branch lowering cannot model.
+        def contains_yield(node):
+            if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
+                                 ast.DictComp, ast.GeneratorExp)):
+                return False
+            if isinstance(node, (ast.Yield, ast.YieldFrom)):
+                return True
+            return any(
+                contains_yield(child)
+                for child in ast.iter_child_nodes(node)
+            )
+
+        def has_yielding_boolop(node):
+            if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
+                                 ast.DictComp, ast.GeneratorExp)):
+                return False
+            if isinstance(node, ast.BoolOp) and contains_yield(node):
+                return True
+            return any(
+                has_yielding_boolop(child)
+                for child in ast.iter_child_nodes(node)
+            )
+
+        if has_yielding_boolop(stmt):
+            return None
+
         pre_stmts: List[ast.stmt] = []
         stmt_copy = copy.deepcopy(stmt)
         # Preserve original statement reference for snippet unparsing
@@ -573,6 +603,40 @@ class CFGBuilder:
                 # Declarations count as atomic statements in enclosing scope; bodies are not traversed here
                 curr.add_statement(stmt)
                 continue
+
+            # Model generator suspension points before lowering the statement.
+            # Only expressions evaluated by this statement are inspected; nested
+            # statement bodies and nested generator scopes are handled separately.
+            for yield_node in self._get_statement_yields(stmt):
+                is_delegated = isinstance(yield_node, ast.YieldFrom)
+                suspension = self._create_block(
+                    block_type="yield_suspension",
+                    label="yield from suspension" if is_delegated else "yield suspension",
+                    lineno=getattr(yield_node, "lineno", getattr(stmt, "lineno", None)),
+                )
+                continuation = self._create_block(
+                    block_type="basic_block",
+                    label="resume after yield from" if is_delegated else "resume after yield",
+                    lineno=getattr(yield_node, "lineno", getattr(stmt, "lineno", None)),
+                )
+                self._add_edge(
+                    curr.block_id,
+                    suspension.block_id,
+                    edge_type="yield_suspend",
+                    label="delegated suspension" if is_delegated else "generator suspended",
+                )
+                self._add_edge(
+                    suspension.block_id,
+                    continuation.block_id,
+                    edge_type="yield_resume",
+                    label="resume after delegated iteration" if is_delegated else "next generator advancement",
+                )
+                if is_delegated:
+                    self._add_limitation(
+                        "yield from delegation and injected-exception behavior are "
+                        "modeled conservatively; delegated iterator execution is not evaluated"
+                    )
+                curr = continuation
 
             # Check if this statement has an embedded branching expression requiring lowering
             branch_info = self._extract_first_branch(stmt)
@@ -863,6 +927,111 @@ class CFGBuilder:
             return None
         return join_block
 
+    def _get_statement_yields(self, stmt: ast.stmt) -> List[ast.AST]:
+        """Return yield expressions evaluated by this statement, in evaluation order.
+
+        Nested statement bodies are deliberately excluded because their CFGs are
+        built independently by the normal statement handlers. Comprehensions,
+        generator expressions, and lambdas own separate execution scopes.
+        """
+        roots = []
+
+        if isinstance(stmt, (ast.Return, ast.Expr)):
+            if stmt.value is not None:
+                roots.append(stmt.value)
+        elif isinstance(stmt, ast.Raise):
+            if stmt.exc is not None:
+                roots.append(stmt.exc)
+            if stmt.cause is not None:
+                roots.append(stmt.cause)
+        elif isinstance(stmt, ast.Assign):
+            roots.append(stmt.value)
+        elif isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                roots.append(stmt.value)
+        elif isinstance(stmt, ast.AugAssign):
+            roots.extend((stmt.target, stmt.value))
+        elif isinstance(stmt, ast.If):
+            roots.append(stmt.test)
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            roots.append(stmt.iter)
+        elif isinstance(stmt, ast.While):
+            roots.append(stmt.test)
+        elif isinstance(stmt, ast.Assert):
+            roots.append(stmt.test)
+            if stmt.msg is not None:
+                roots.append(stmt.msg)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            roots.extend(item.context_expr for item in stmt.items)
+        elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+            roots.append(stmt.subject)
+
+        found = []
+
+        def contains_yield(node: ast.AST) -> bool:
+            if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
+                                 ast.DictComp, ast.GeneratorExp)):
+                return False
+
+            if isinstance(node, (ast.Yield, ast.YieldFrom)):
+                return True
+
+            return any(
+                contains_yield(child)
+                for child in ast.iter_child_nodes(node)
+            )
+
+        def visit(node: ast.AST):
+            if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
+                                 ast.DictComp, ast.GeneratorExp)):
+                return
+
+            if isinstance(node, (ast.Yield, ast.YieldFrom)):
+                if node.value is not None:
+                    visit(node.value)
+                found.append(node)
+                return
+
+            if isinstance(node, ast.BoolOp) and contains_yield(node):
+                self._add_limitation(
+                    "Yield expressions inside short-circuit Boolean expressions "
+                    "are not modeled with conditional suspension paths; "
+                    "the affected generator CFG is partial"
+                )
+                return
+
+            if isinstance(node, ast.IfExp):
+                visit(node.test)
+
+                if contains_yield(node.body) or contains_yield(node.orelse):
+                    self._add_limitation(
+                        "conditional-expression branches containing yield expressions "
+                        "are conservatively lowered; suspension behavior is not fully "
+                        "modeled, so the affected generator CFG is partial"
+                    )
+                    return
+
+                visit(node.body)
+                visit(node.orelse)
+                return
+
+            for child in ast.iter_child_nodes(node):
+                visit(child)
+
+        for root in roots:
+            # A while condition is evaluated again on every loop iteration.
+            # The pre-statement suspension model cannot represent that path.
+            if isinstance(stmt, ast.While) and root is stmt.test and contains_yield(root):
+                self._add_limitation(
+                    "Yield expressions in while conditions are not modeled on "
+                    "the repeated loop-test path; the affected generator CFG is partial"
+                )
+                continue
+
+            visit(root)
+
+        return found
+
     @staticmethod
     def _iter_expr_nodes(node: ast.AST):
         """Yield AST nodes within the current scope, skipping nested def/class/lambda bodies."""
@@ -878,6 +1047,7 @@ class CFGBuilder:
         """Scans for embedded comprehensions, chained comparisons, or yields within non-branching statements."""
         nodes = self._iter_expr_nodes(stmt) if skip_nested_scopes else ast.walk(stmt)
         for node in nodes:
+
             if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
                 self._add_limitation("Comprehension loops and filters are summarized at basic-block level")
                 self._record_decision("comprehension_for", len(node.generators))
@@ -887,8 +1057,6 @@ class CFGBuilder:
             elif isinstance(node, ast.Compare) and len(node.ops) > 1:
                 self._add_limitation("Chained comparison short-circuiting is summarized at basic-block level")
                 self._record_decision("chained_comparison", len(node.ops) - 1)
-            elif isinstance(node, (ast.Yield, ast.YieldFrom)):
-                self._add_limitation("Generator yield/resume control flow is summarized")
 
     def _active_cleanup_for_transfer(
         self,
