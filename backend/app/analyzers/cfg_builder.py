@@ -479,6 +479,33 @@ class CFGBuilder:
         ):
             return None
 
+        # Short-circuit expressions containing yields need conditional
+        # suspension paths, which embedded-branch lowering cannot model.
+        def contains_yield(node):
+            if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
+                                 ast.DictComp, ast.GeneratorExp)):
+                return False
+            if isinstance(node, (ast.Yield, ast.YieldFrom)):
+                return True
+            return any(
+                contains_yield(child)
+                for child in ast.iter_child_nodes(node)
+            )
+
+        def has_yielding_boolop(node):
+            if isinstance(node, (ast.Lambda, ast.ListComp, ast.SetComp,
+                                 ast.DictComp, ast.GeneratorExp)):
+                return False
+            if isinstance(node, ast.BoolOp) and contains_yield(node):
+                return True
+            return any(
+                has_yielding_boolop(child)
+                for child in ast.iter_child_nodes(node)
+            )
+
+        if has_yielding_boolop(stmt):
+            return None
+
         pre_stmts: List[ast.stmt] = []
         stmt_copy = copy.deepcopy(stmt)
         # Preserve original statement reference for snippet unparsing
@@ -900,7 +927,6 @@ class CFGBuilder:
             return None
         return join_block
 
- feat/91-generator-suspension-resumption
     def _get_statement_yields(self, stmt: ast.stmt) -> List[ast.AST]:
         """Return yield expressions evaluated by this statement, in evaluation order.
 
@@ -966,6 +992,14 @@ class CFGBuilder:
                 found.append(node)
                 return
 
+            if isinstance(node, ast.BoolOp) and contains_yield(node):
+                self._add_limitation(
+                    "Yield expressions inside short-circuit Boolean expressions "
+                    "are not modeled with conditional suspension paths; "
+                    "the affected generator CFG is partial"
+                )
+                return
+
             if isinstance(node, ast.IfExp):
                 visit(node.test)
 
@@ -985,13 +1019,18 @@ class CFGBuilder:
                 visit(child)
 
         for root in roots:
+            # A while condition is evaluated again on every loop iteration.
+            # The pre-statement suspension model cannot represent that path.
+            if isinstance(stmt, ast.While) and root is stmt.test and contains_yield(root):
+                self._add_limitation(
+                    "Yield expressions in while conditions are not modeled on "
+                    "the repeated loop-test path; the affected generator CFG is partial"
+                )
+                continue
+
             visit(root)
 
         return found
-
-    def _inspect_statement_expressions(self, stmt: ast.stmt):
-        """Scans for embedded comprehensions and chained comparisons."""
-        for node in ast.walk(stmt):
 
     @staticmethod
     def _iter_expr_nodes(node: ast.AST):

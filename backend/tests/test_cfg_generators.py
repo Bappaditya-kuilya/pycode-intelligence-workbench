@@ -179,3 +179,50 @@ def gen(flag):
         "conditional-expression branches" in item
         for item in cfg.limitations
     )
+
+def test_short_circuit_boolean_yields_mark_cfg_partial():
+    _, cfg = build_generator("""
+def gen():
+    result = (yield "first") and (yield "second")
+""")
+
+    assert cfg.cyclomatic_status == "PARTIAL"
+    assert "yield_suspend" not in edge_types(cfg)
+    assert "yield_resume" not in edge_types(cfg)
+    assert any(
+        "short-circuit Boolean expressions" in item
+        for item in cfg.limitations
+    )
+
+
+def test_short_circuit_boolean_yields_in_if_condition_mark_cfg_partial():
+    _, cfg = build_generator("""
+def gen():
+    if (yield "first") and (yield "second"):
+        process()
+""")
+
+    assert cfg.cyclomatic_status == "PARTIAL"
+    assert "yield_suspend" not in edge_types(cfg)
+    assert "yield_resume" not in edge_types(cfg)
+    assert any(
+        "short-circuit Boolean expressions" in item
+        for item in cfg.limitations
+    )
+
+
+def test_yield_in_while_condition_marks_cfg_partial():
+    _, cfg = build_generator("""
+def gen():
+    while (yield "continue?"):
+        process()
+""")
+
+    assert cfg.cyclomatic_status == "PARTIAL"
+    assert "yield_suspend" not in edge_types(cfg)
+    assert "yield_resume" not in edge_types(cfg)
+    assert any(
+        "while conditions" in item
+        and "repeated loop-test path" in item
+        for item in cfg.limitations
+    )
