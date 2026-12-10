@@ -149,7 +149,7 @@ If a local variable shares its name with an indexed function, the name is record
 
 ### 4.2 Built-in and Container Operation Sets
 
-- `BUILTIN_OPERATIONS`: `len`, `range`, `enumerate`, `zip`, `min`, `max`, `sum`, `sorted`, `reversed`, `map`, `filter`, `any`, `all`, `abs`, `round`, `int`, `float`, `str`, `bool`, `list`, `dict`, `set`, `tuple`, `print`, `next`, `iter`, `hash`, `ord`, `chr`, `id`, `repr`.
+- `BUILTIN_OPERATIONS`: `len`, `range`, `enumerate`, `zip`, `min`, `max`, `sum`, `sorted`, `reversed`, `map`, `filter`, `any`, `all`, `abs`, `round`, `int`, `float`, `str`, `bool`, `list`, `dict`, `set`, `tuple`, `print`, `next`, `iter`, `anext`, `aiter`, `hash`, `ord`, `chr`, `id`, `repr`.
 - `BUILTIN_CONTAINER_METHODS`: `append`, `extend`, `pop`, `insert`, `remove`, `clear`, `index`, `count`, `sort`, `reverse`, `copy`, `get`, `keys`, `values`, `items`, `update`, `add`, `discard`.
 
 ### 4.3 Strongly Connected Components (SCCs)
@@ -232,9 +232,12 @@ Recursive call structures are discovered by `RecursionAnalyzer` (`backend/app/an
 | **Divide-and-Conquer (Binary Search)** | $T(n) = T(n / 2) + O(1)$ | $O(\log n)$ | $O(\log n)$ (Stack) | `test_half_size_logarithmic` |
 | **Divide-and-Conquer (Merge Sort)** | $T(n) = 2 T(n / 2) + O(n)$ | $O(n \log n)$ | $O(n)$ (Stack + Slices) | `test_merge_sort_recurrence` |
 | **Divide-and-Conquer (4-way split)** | $T(n) = 4 T(n / 2) + O(n)$ | $O(n^2)$ | $O(\log n)$ (Stack) | `test_divide_conquer_4_parts_quadratic` |
-| **Recursion Inside Loop** | $T(n) = n \cdot T(n - 1) + O(1)$ | $O(n!)$ | $O(n)$ (Stack) | `test_recursion_inside_loop_factorial` |
+| **Recursion Inside a Fixed Range** | $T(n) = k \cdot T(n - 1) + O(1)$ | $O(n)$ for one call per frame, $O(k^n)$ for $k > 1$ | $O(n)$ (Stack) | `test_recursion_inside_fixed_range` |
+| **Recursion Inside an Input-Sized Range** | $T(n) = n \cdot T(n - 1) + O(n)$ | $O(n!)$ | $O(n)$ (Stack) | `test_recursion_inside_loop_factorial` |
 | **Memoized Recursion** | State-space $n$, $O(1)$ transitions | $O(n)$ | $O(n)$ (Cache + Stack) | `test_memoized_fibonacci_linear` |
 | **Unsupported Recurrence** | Non-standard / unmodeled equations | `Unsupported` | $O(1)$ fallback | `test_unresolved_external_call` |
+
+The loop recurrence solver uses a proven iteration count for a single `range` loop with straight-line recursive calls that decrement the first parameter by one. A nonempty fixed-size loop requires a terminating base case. An empty range leaves only local work. The analyzer reports a partial result for loop bounds or recursive call paths it cannot prove, including independent bounds such as `range(m)` when recursion decrements `n`.
 
 ---
 
@@ -276,8 +279,8 @@ The file-wide optimization suggestions come from `OperationAnalyzer.analyze_all_
 BUILTIN_COST_MODEL = {
     "len": O(1), "range": O(1), "print": O(1), "abs": O(1), "round": O(1),
     "int": O(1), "float": O(1), "bool": O(1), "enumerate": O(1), "zip": O(1),
-    "reversed": O(1), "next": O(1), "iter": O(1), "hash": O(1), "ord": O(1),
-    "chr": O(1), "id": O(1), "repr": O(1),
+    "reversed": O(1), "next": O(1), "iter": O(1), "anext": O(1), "aiter": O(1),
+    "hash": O(1), "ord": O(1), "chr": O(1), "id": O(1), "repr": O(1),
     "min": O(n), "max": O(n), "sum": O(n), "all": O(n), "any": O(n),
     "list": O(n), "dict": O(n), "set": O(n), "tuple": O(n),
     "sorted": O(n log n)
@@ -311,6 +314,15 @@ BUILTIN_METHOD_COST_MODEL = {
    $$\text{Cost} = n \times O(k)$$
    *(e.g. an $O(n)$ helper called inside an $O(n)$ loop results in $O(n^2)$).*
 3. **Unresolved External Calls**: When a function invokes an unresolvable external function or unknown dynamic method without a cost model, the cost composer records an `UnresolvedCostItem` and downgrades completeness.
+4. **Deferred Callee Bodies**: Calling a generator, coroutine or async-generator function does not run its body. `CostComposer._resolve_call_site_cost()` charges only the eagerly evaluated call arguments until the body is driven:
+
+   | Callee `func_type` | Body charged when the call site is | Otherwise |
+   |---|---|---|
+   | `"generator"` | consumed: the iterable of `for`, an eager list/set/dict comprehension, or the argument of `list`, `set`, `tuple`, `sum`, `iter`, `next`, `sorted`, `enumerate`, `zip` | $O(1)$ object creation plus argument cost |
+   | `"async_function"` | directly awaited (`await f(...)`) | $O(1)$ coroutine creation plus argument cost |
+   | `"async_generator"` | advanced: the iterable of `async for`, an eager async list/set/dict comprehension, or the argument of `anext` | $O(1)$ object creation plus argument cost |
+
+   A generator expression (sync or async) is lazy and does not consume its iterable. When an async generator is consumed through `async for` or an async comprehension, the stream cardinality cannot be proven statically, so the consumer keeps the `Unknown` bound and `PARTIAL` status described in §9. A single `next()`/`anext()` advancement is charged with the full body cost as a conservative upper bound. Regression tests: `test_async_generator_deferred_execution.py`.
 
 ---
 

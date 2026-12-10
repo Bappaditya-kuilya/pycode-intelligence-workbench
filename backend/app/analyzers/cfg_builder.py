@@ -225,6 +225,26 @@ class _TryContext:
         self.finally_id = finally_id
 
 
+class _CleanupContext:
+    def __init__(
+        self,
+        loop_depth: int,
+        try_depth: int = 0,
+        edge_type: str = "finally_cleanup",
+    ):
+        self.loop_depth = loop_depth
+        self.try_depth = try_depth
+        self.edge_type = edge_type
+        # Maps (edge_type, target_id, label) -> list of source block_ids
+        self.pending_transfers: Dict[Tuple[str, str, str], List[str]] = {}
+
+    def add_pending(self, source_block_id: str, edge_type: str, target_id: str, label: str) -> None:
+        key = (edge_type, target_id, label)
+        sources = self.pending_transfers.setdefault(key, [])
+        if source_block_id not in sources:
+            sources.append(source_block_id)
+
+
 class CFGBuilder:
     """Constructs control flow graphs with maximal straight-line basic block decomposition."""
 
@@ -257,6 +277,7 @@ class CFGBuilder:
 
         self.loop_stack: List[_LoopContext] = []
         self.try_stack: List[_TryContext] = []
+        self.cleanup_stack: List[_CleanupContext] = []
         self.decision_points: Dict[str, int] = {}
         self.limitations: List[str] = []
         self.expr_temp_counter = 0
@@ -451,8 +472,11 @@ class CFGBuilder:
         if (isinstance(stmt, ast.Assert) and isinstance(stmt.test, ast.UnaryOp)
                 and isinstance(stmt.test.op, ast.Not) and isinstance(stmt.test.operand, ast.BoolOp)):
             return None
-        # Do not decompose top-level BoolOp or IfExp in If (handled directly by _handle_if)
-        if isinstance(stmt, ast.If) and isinstance(stmt.test, (ast.BoolOp, ast.IfExp)):
+        # Do not decompose top-level BoolOp, IfExp, or chained Compare in If (handled directly by _handle_if)
+        if isinstance(stmt, ast.If) and (
+            isinstance(stmt.test, (ast.BoolOp, ast.IfExp))
+            or (isinstance(stmt.test, ast.Compare) and len(stmt.test.ops) > 1)
+        ):
             return None
 
         pre_stmts: List[ast.stmt] = []
@@ -876,6 +900,7 @@ class CFGBuilder:
             return None
         return join_block
 
+ feat/91-generator-suspension-resumption
     def _get_statement_yields(self, stmt: ast.stmt) -> List[ast.AST]:
         """Return yield expressions evaluated by this statement, in evaluation order.
 
@@ -967,6 +992,23 @@ class CFGBuilder:
     def _inspect_statement_expressions(self, stmt: ast.stmt):
         """Scans for embedded comprehensions and chained comparisons."""
         for node in ast.walk(stmt):
+
+    @staticmethod
+    def _iter_expr_nodes(node: ast.AST):
+        """Yield AST nodes within the current scope, skipping nested def/class/lambda bodies."""
+        stack = [node]
+        while stack:
+            curr = stack.pop()
+            if isinstance(curr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+                continue
+            yield curr
+            stack.extend(ast.iter_child_nodes(curr))
+
+    def _inspect_statement_expressions(self, stmt: ast.stmt, skip_nested_scopes: bool = False):
+        """Scans for embedded comprehensions, chained comparisons, or yields within non-branching statements."""
+        nodes = self._iter_expr_nodes(stmt) if skip_nested_scopes else ast.walk(stmt)
+        for node in nodes:
+
             if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
                 self._add_limitation("Comprehension loops and filters are summarized at basic-block level")
                 self._record_decision("comprehension_for", len(node.generators))
@@ -977,11 +1019,74 @@ class CFGBuilder:
                 self._add_limitation("Chained comparison short-circuiting is summarized at basic-block level")
                 self._record_decision("chained_comparison", len(node.ops) - 1)
 
+    def _active_cleanup_for_transfer(
+        self,
+        is_loop_transfer: bool,
+        target_try_depth: Optional[int] = None,
+    ) -> Optional[_CleanupContext]:
+        if not self.cleanup_stack:
+            return None
+        ctx = self.cleanup_stack[-1]
+        if is_loop_transfer and len(self.loop_stack) > ctx.loop_depth:
+            return None
+        if target_try_depth is not None and ctx.try_depth < target_try_depth:
+            return None
+        return ctx
+
+    def _route_abrupt_transfer(
+        self,
+        curr: BasicBlock,
+        edge_type: str,
+        target_id: str,
+        label: str,
+        is_loop_transfer: bool = False,
+        target_try_depth: Optional[int] = None,
+    ) -> None:
+        ctx = self._active_cleanup_for_transfer(is_loop_transfer, target_try_depth=target_try_depth)
+        if ctx is not None:
+            ctx.add_pending(curr.block_id, edge_type, target_id, label)
+        else:
+            self._add_edge(curr.block_id, target_id, edge_type=edge_type, label=label)
+
+    def _emit_specialized_cleanups(
+        self,
+        cleanup_ctx: _CleanupContext,
+        block_type: str,
+        label_prefix: str,
+        body_stmts: Optional[List[ast.stmt]] = None,
+    ) -> None:
+        for (edge_type, target_id, label), source_ids in cleanup_ctx.pending_transfers.items():
+            abrupt_cleanup = self._create_block(
+                block_type=block_type,
+                label=f"{label_prefix} ({label})",
+            )
+            for src_id in source_ids:
+                self._add_edge(
+                    src_id,
+                    abrupt_cleanup.block_id,
+                    edge_type=cleanup_ctx.edge_type,
+                    label=f"{label} -> cleanup",
+                )
+            fin_final = (
+                self._build_statements(body_stmts, current_block=abrupt_cleanup)
+                if body_stmts
+                else abrupt_cleanup
+            )
+            if fin_final and not fin_final.is_unreachable and fin_final.terminator_type == "fallthrough":
+                self._route_abrupt_transfer(
+                    fin_final,
+                    edge_type=edge_type,
+                    target_id=target_id,
+                    label=label,
+                    is_loop_transfer=(edge_type in ("break", "continue")),
+                    target_try_depth=len(self.try_stack) if edge_type == "except_dispatch" else None,
+                )
+
     def _handle_return(self, stmt: ast.Return, curr: BasicBlock) -> BasicBlock:
         self._inspect_statement_expressions(stmt)
         curr.add_statement(stmt)
         curr.terminator_type = "return"
-        self._add_edge(curr.block_id, self.exit_id, edge_type="return", label="return")
+        self._route_abrupt_transfer(curr, edge_type="return", target_id=self.exit_id, label="return")
         return curr
 
     def _handle_raise(self, stmt: ast.Raise, curr: BasicBlock) -> BasicBlock:
@@ -990,35 +1095,51 @@ class CFGBuilder:
         curr.terminator_type = "raise"
         if self.try_stack:
             try_ctx = self.try_stack[-1]
+            cleanup_inside_try = (
+                bool(self.cleanup_stack)
+                and self.cleanup_stack[-1].try_depth >= len(self.try_stack)
+            )
             for h_id in try_ctx.handler_ids:
-                self._add_edge(curr.block_id, h_id, edge_type="except_dispatch", label="except_dispatch (candidate)")
-            if try_ctx.finally_id:
-                self._add_edge(curr.block_id, try_ctx.finally_id, edge_type="finally_cleanup", label="raise (unhandled)")
-            else:
-                self._add_edge(curr.block_id, self.exit_id, edge_type="raise", label="raise (unhandled)")
+                if cleanup_inside_try:
+                    self._route_abrupt_transfer(
+                        curr,
+                        edge_type="except_dispatch",
+                        target_id=h_id,
+                        label="except_dispatch (candidate)",
+                        target_try_depth=len(self.try_stack),
+                    )
+                else:
+                    self._add_edge(curr.block_id, h_id, edge_type="except_dispatch", label="except_dispatch (candidate)")
+            self._route_abrupt_transfer(curr, edge_type="raise", target_id=self.exit_id, label="raise (unhandled)")
             self._add_limitation("Exception flow does not represent all statement-level implicit exceptions")
         else:
-            self._add_edge(curr.block_id, self.exit_id, edge_type="raise", label="raise")
+            self._route_abrupt_transfer(curr, edge_type="raise", target_id=self.exit_id, label="raise")
         return curr
 
     def _handle_break(self, stmt: ast.Break, curr: BasicBlock) -> BasicBlock:
         curr.add_statement(stmt)
         curr.terminator_type = "break"
-        if self.loop_stack:
-            target_id = self.loop_stack[-1].exit_id
-            self._add_edge(curr.block_id, target_id, edge_type="break", label="break")
-        else:
-            self._add_edge(curr.block_id, self.exit_id, edge_type="break", label="break")
+        target_id = self.loop_stack[-1].exit_id if self.loop_stack else self.exit_id
+        self._route_abrupt_transfer(
+            curr,
+            edge_type="break",
+            target_id=target_id,
+            label="break",
+            is_loop_transfer=True,
+        )
         return curr
 
     def _handle_continue(self, stmt: ast.Continue, curr: BasicBlock) -> BasicBlock:
         curr.add_statement(stmt)
         curr.terminator_type = "continue"
-        if self.loop_stack:
-            target_id = self.loop_stack[-1].header_id
-            self._add_edge(curr.block_id, target_id, edge_type="continue", label="continue")
-        else:
-            self._add_edge(curr.block_id, self.entry_id, edge_type="continue", label="continue")
+        target_id = self.loop_stack[-1].header_id if self.loop_stack else self.entry_id
+        self._route_abrupt_transfer(
+            curr,
+            edge_type="continue",
+            target_id=target_id,
+            label="continue",
+            is_loop_transfer=True,
+        )
         return curr
 
     def _handle_if(self, stmt: ast.If, curr: BasicBlock) -> BasicBlock:
@@ -1027,10 +1148,21 @@ class CFGBuilder:
 
         then_start = self._create_block(block_type="basic_block", label="Then")
         has_else = bool(stmt.orelse)
+        is_chained_compare = isinstance(stmt.test, ast.Compare) and len(stmt.test.ops) > 1
+        is_short_circuit_test = isinstance(stmt.test, ast.BoolOp) or is_chained_compare
 
         if isinstance(stmt.test, ast.BoolOp):
             else_start = self._create_block(block_type="basic_block", label="Else") if has_else else self._create_block(block_type="basic_block", label="Join")
             entry_test = self._build_boolean_expr(
+                expr=stmt.test,
+                true_target_id=then_start.block_id,
+                false_target_id=else_start.block_id,
+                decompose_chained_compares=self._boolop_contains_chained_compare(stmt.test),
+            )
+            self._add_edge(curr.block_id, entry_test.block_id, edge_type="fallthrough")
+        elif is_chained_compare:
+            else_start = self._create_block(block_type="basic_block", label="Else") if has_else else self._create_block(block_type="basic_block", label="Join")
+            entry_test = self._build_chained_compare(
                 expr=stmt.test,
                 true_target_id=then_start.block_id,
                 false_target_id=else_start.block_id,
@@ -1072,13 +1204,13 @@ class CFGBuilder:
         if has_else and else_start:
             else_final = self._build_statements(stmt.orelse, current_block=else_start)
         else:
-            else_final = else_start  # In BoolOp case without else, else_start was join block
+            else_final = else_start  # In short-circuit case without else, else_start was join block
 
         then_falls_through = then_final and not then_final.is_unreachable and then_final.terminator_type == "fallthrough"
-        else_falls_through = (not has_else and not isinstance(stmt.test, ast.BoolOp)) or (else_final and not else_final.is_unreachable and else_final.terminator_type == "fallthrough")
+        else_falls_through = (not has_else and not is_short_circuit_test) or (else_final and not else_final.is_unreachable and else_final.terminator_type == "fallthrough")
 
         if then_falls_through or else_falls_through:
-            if not has_else and isinstance(stmt.test, ast.BoolOp) and else_start:
+            if not has_else and is_short_circuit_test and else_start:
                 join_block = else_start
             else:
                 join_block = self._create_block(block_type="basic_block", label="Join")
@@ -1087,18 +1219,130 @@ class CFGBuilder:
                 self._add_edge(then_final.block_id, join_block.block_id, edge_type="fallthrough")
             if has_else and else_falls_through and else_final:
                 self._add_edge(else_final.block_id, join_block.block_id, edge_type="fallthrough")
-            elif not has_else and not isinstance(stmt.test, ast.BoolOp):
+            elif not has_else and not is_short_circuit_test:
                 self._add_edge(header_block.block_id, join_block.block_id, edge_type="branch_false", label="False")
 
             return join_block
         else:
             return None
 
+    def _inspect_compare_operand(self, operand: ast.AST):
+        """Checks a decomposed comparison operand for unsupported or summarized constructs."""
+        operand_copy = copy.deepcopy(operand)
+        self._inspect_statement_expressions(ast.Expr(value=operand_copy))
+        if self._contains_branch(operand_copy):
+            self._add_limitation(
+                "Embedded branching expressions inside chained comparison operands are summarized at basic-block level"
+            )
+
+    def _build_chained_compare(
+        self,
+        expr: ast.Compare,
+        true_target_id: str,
+        false_target_id: str,
+    ) -> BasicBlock:
+        """Decomposes a chained comparison into source-ordered short-circuit decision blocks."""
+        op_count = len(expr.ops)
+        self._record_decision("chained_comparison", op_count - 1)
+
+        blocks: List[BasicBlock] = []
+        left_eval: ast.AST = copy.deepcopy(expr.left)
+        left_display: ast.AST = expr.left
+
+        for i, (op, right_orig) in enumerate(zip(expr.ops, expr.comparators)):
+            if i == 0:
+                self._inspect_compare_operand(left_display)
+            self._inspect_compare_operand(right_orig)
+
+            left_assign = None
+            if i < op_count - 1 and not _is_atomic(right_orig):
+                if not _is_atomic(left_eval):
+                    left_tmp = self._next_expr_temp()
+                    left_assign = ast.Assign(
+                        targets=[ast.Name(id=left_tmp, ctx=ast.Store())],
+                        value=left_eval,
+                    )
+                    left_assign.is_synthetic = True
+                    ast.copy_location(left_assign, left_display)
+                    ast.fix_missing_locations(left_assign)
+
+                    left_eval = InternalTempRef(temp_id=left_tmp)
+                    ast.copy_location(left_eval, left_display)
+
+                tmp_name = self._next_expr_temp()
+                assign = ast.Assign(
+                    targets=[ast.Name(id=tmp_name, ctx=ast.Store())],
+                    value=copy.deepcopy(right_orig),
+                )
+                assign.is_synthetic = True
+                ast.copy_location(assign, right_orig)
+                ast.fix_missing_locations(assign)
+
+                right_eval: ast.AST = InternalTempRef(temp_id=tmp_name)
+                ast.copy_location(right_eval, right_orig)
+                next_left_eval: ast.AST = InternalTempRef(temp_id=tmp_name)
+                ast.copy_location(next_left_eval, right_orig)
+            else:
+                assign = None
+                right_eval = copy.deepcopy(right_orig)
+                next_left_eval = copy.deepcopy(right_orig)
+
+            display_cmp = ast.Compare(
+                left=copy.deepcopy(left_display),
+                ops=[copy.deepcopy(op)],
+                comparators=[copy.deepcopy(right_orig)],
+            )
+            cmp_node = ast.Compare(
+                left=left_eval,
+                ops=[copy.deepcopy(op)],
+                comparators=[right_eval],
+            )
+            ast.copy_location(cmp_node, expr)
+            s_lineno = getattr(left_display, "lineno", getattr(expr, "lineno", None))
+            s_end_lineno = getattr(right_orig, "end_lineno", getattr(expr, "end_lineno", s_lineno))
+            if s_lineno is not None:
+                cmp_node.lineno = s_lineno
+            if s_end_lineno is not None:
+                cmp_node.end_lineno = s_end_lineno
+            cmp_node._original_expr = display_cmp
+
+            sb = self._create_block(
+                block_type="short_circuit_header",
+                label=f"test {ast.unparse(display_cmp)}",
+                lineno=s_lineno,
+            )
+            sb.end_lineno = s_end_lineno
+            if left_assign is not None:
+                sb.statements.append(left_assign)
+            if assign is not None:
+                sb.statements.append(assign)
+            sb.statements.append(cmp_node)
+            blocks.append(sb)
+
+            left_eval = next_left_eval
+            left_display = right_orig
+
+        for i, block in enumerate(blocks):
+            true_dest = blocks[i + 1].block_id if i < len(blocks) - 1 else true_target_id
+            self._add_edge(block.block_id, true_dest, edge_type="branch_true", label="True")
+            self._add_edge(block.block_id, false_target_id, edge_type="branch_false", label="False")
+
+        return blocks[0]
+
+    @staticmethod
+    def _boolop_contains_chained_compare(node: ast.AST) -> bool:
+        """Return whether an expression contains any chained Compare node within the current scope."""
+        return any(
+            isinstance(curr, ast.Compare) and len(curr.ops) > 1
+            for curr in CFGBuilder._iter_expr_nodes(node)
+        )
+
     def _build_boolean_expr(
         self,
         expr: ast.AST,
         true_target_id: str,
         false_target_id: str,
+        decompose_chained_compares: bool = False,
     ) -> BasicBlock:
         """Recursively decomposes boolean expressions (and / or) into explicit short-circuit decision sub-blocks."""
         if isinstance(expr, ast.BoolOp):
@@ -1111,6 +1355,7 @@ class CFGBuilder:
                 expr=expr.values[-1],
                 true_target_id=true_target_id,
                 false_target_id=false_target_id,
+                decompose_chained_compares=decompose_chained_compares,
             )
 
             for val in reversed(expr.values[:-1]):
@@ -1120,6 +1365,7 @@ class CFGBuilder:
                         expr=val,
                         true_target_id=current_entry.block_id,
                         false_target_id=false_target_id,
+                        decompose_chained_compares=decompose_chained_compares,
                     )
                 else:
                     # For OR: if true, short-circuit to true_target_id; if false, go to next sub-expression entry
@@ -1127,10 +1373,24 @@ class CFGBuilder:
                         expr=val,
                         true_target_id=true_target_id,
                         false_target_id=current_entry.block_id,
+                        decompose_chained_compares=decompose_chained_compares,
                     )
 
             return current_entry
         else:
+            if decompose_chained_compares and isinstance(expr, ast.Compare) and len(expr.ops) > 1:
+                return self._build_chained_compare(
+                    expr=expr,
+                    true_target_id=true_target_id,
+                    false_target_id=false_target_id,
+                )
+            if decompose_chained_compares:
+                leaf_copy = copy.deepcopy(expr)
+                self._inspect_statement_expressions(ast.Expr(value=leaf_copy), skip_nested_scopes=True)
+                if any(isinstance(child, (ast.BoolOp, ast.IfExp)) for child in self._iter_expr_nodes(leaf_copy)):
+                    self._add_limitation(
+                        "Embedded branching expressions inside boolean operands are summarized at basic-block level"
+                    )
             code_label = ast.unparse(expr)
             sb = self._create_block(
                 block_type="short_circuit_header",
@@ -1144,52 +1404,88 @@ class CFGBuilder:
 
     def _handle_loop(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
         is_while = isinstance(stmt, ast.While)
+        is_chained_while = (
+            is_while and isinstance(stmt.test, ast.Compare) and len(stmt.test.ops) > 1
+        )
+        is_boolop_chained_while = (
+            is_while
+            and isinstance(stmt.test, ast.BoolOp)
+            and self._boolop_contains_chained_compare(stmt.test)
+        )
+        is_decomposed_while = is_chained_while or is_boolop_chained_while
         self._record_decision("while" if is_while else "for", 1)
 
-        test_code = ast.unparse(stmt.test) if is_while else f"{ast.unparse(stmt.target)} in {ast.unparse(stmt.iter)}"
-        
-        if not curr.statements and curr.block_type == "basic_block":
-            header_block = curr
-            header_block.block_type = "loop_header"
-            header_block.label = f"{'while' if is_while else 'for'} {test_code}"
-            header_block.lineno = stmt.lineno
-        else:
-            header_block = self._create_block(
-                block_type="loop_header",
-                label=f"{'while' if is_while else 'for'} {test_code}",
-                lineno=stmt.lineno,
-            )
-            self._add_edge(curr.block_id, header_block.block_id, edge_type="fallthrough")
+        header_block: Optional[BasicBlock] = None
+        if not is_decomposed_while:
+            test_code = ast.unparse(stmt.test) if is_while else f"{ast.unparse(stmt.target)} in {ast.unparse(stmt.iter)}"
 
-        header_block.statements.append(stmt.test if is_while else stmt.iter)
+            if not curr.statements and curr.block_type == "basic_block":
+                header_block = curr
+                header_block.block_type = "loop_header"
+                header_block.label = f"{'while' if is_while else 'for'} {test_code}"
+                header_block.lineno = stmt.lineno
+            else:
+                header_block = self._create_block(
+                    block_type="loop_header",
+                    label=f"{'while' if is_while else 'for'} {test_code}",
+                    lineno=stmt.lineno,
+                )
+                self._add_edge(curr.block_id, header_block.block_id, edge_type="fallthrough")
+
+            header_block.statements.append(stmt.test if is_while else stmt.iter)
 
         join_block = self._create_block(block_type="basic_block", label="Loop Exit Join")
         body_start = self._create_block(block_type="basic_block", label="Loop Body")
-        self._add_edge(header_block.block_id, body_start.block_id, edge_type="loop_body", label="Loop")
+        else_start = (
+            self._create_block(block_type="basic_block", label="Loop Else")
+            if stmt.orelse
+            else None
+        )
+        exit_target_id = else_start.block_id if else_start else join_block.block_id
 
-        if stmt.orelse:
-            else_start = self._create_block(block_type="basic_block", label="Loop Else")
-            self._add_edge(header_block.block_id, else_start.block_id, edge_type="loop_exit", label="Exit")
-            self.loop_stack.append(_LoopContext(header_block.block_id, join_block.block_id, else_start.block_id))
+        if is_decomposed_while:
+            if is_chained_while:
+                entry_test = self._build_chained_compare(
+                    expr=stmt.test,
+                    true_target_id=body_start.block_id,
+                    false_target_id=exit_target_id,
+                )
+            else:
+                entry_test = self._build_boolean_expr(
+                    expr=stmt.test,
+                    true_target_id=body_start.block_id,
+                    false_target_id=exit_target_id,
+                    decompose_chained_compares=True,
+                )
+            self._add_edge(curr.block_id, entry_test.block_id, edge_type="fallthrough")
+            loop_header_id = entry_test.block_id
+        else:
+            assert header_block is not None
+            if is_while and self._boolop_contains_chained_compare(stmt.test):
+                self._inspect_statement_expressions(
+                    ast.Expr(value=copy.deepcopy(stmt.test)),
+                    skip_nested_scopes=True,
+                )
+            self._add_edge(header_block.block_id, body_start.block_id, edge_type="loop_body", label="Loop")
+            self._add_edge(header_block.block_id, exit_target_id, edge_type="loop_exit", label="Exit")
+            loop_header_id = header_block.block_id
 
-            body_final = self._build_statements(stmt.body, current_block=body_start)
-            if body_final and not body_final.is_unreachable and body_final.terminator_type == "fallthrough":
-                self._add_edge(body_final.block_id, header_block.block_id, edge_type="loop_back", label="Back")
+        self.loop_stack.append(
+            _LoopContext(
+                loop_header_id,
+                join_block.block_id,
+                else_start.block_id if else_start else None,
+            )
+        )
+        body_final = self._build_statements(stmt.body, current_block=body_start)
+        if body_final and not body_final.is_unreachable and body_final.terminator_type == "fallthrough":
+            self._add_edge(body_final.block_id, loop_header_id, edge_type="loop_back", label="Back")
+        self.loop_stack.pop()
 
-            self.loop_stack.pop()
-
+        if else_start:
             else_final = self._build_statements(stmt.orelse, current_block=else_start)
             if else_final and not else_final.is_unreachable and else_final.terminator_type == "fallthrough":
                 self._add_edge(else_final.block_id, join_block.block_id, edge_type="fallthrough")
-        else:
-            self._add_edge(header_block.block_id, join_block.block_id, edge_type="loop_exit", label="Exit")
-            self.loop_stack.append(_LoopContext(header_block.block_id, join_block.block_id))
-
-            body_final = self._build_statements(stmt.body, current_block=body_start)
-            if body_final and not body_final.is_unreachable and body_final.terminator_type == "fallthrough":
-                self._add_edge(body_final.block_id, header_block.block_id, edge_type="loop_back", label="Back")
-
-            self.loop_stack.pop()
 
         return join_block
 
@@ -1245,22 +1541,37 @@ class CFGBuilder:
         return next_block
 
     def _handle_with(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
-        with_label = ast.unparse(stmt.items[0]) if hasattr(stmt, "items") and stmt.items else "with"
-        with_header = self._create_block(block_type="basic_block", label=f"with {with_label}", lineno=stmt.lineno)
+        is_async = isinstance(stmt, ast.AsyncWith)
+        prefix = "async with" if is_async else "with"
+        with_label = ast.unparse(stmt.items[0]) if hasattr(stmt, "items") and stmt.items else prefix
+        with_header = self._create_block(block_type="basic_block", label=f"{prefix} {with_label}", lineno=stmt.lineno)
         with_header.statements.append(stmt)
         self._add_edge(curr.block_id, with_header.block_id, edge_type="fallthrough")
 
+        cleanup_label = "AsyncWith Cleanup" if is_async else "With Cleanup"
+        cleanup_ctx = _CleanupContext(len(self.loop_stack), len(self.try_stack), edge_type="with_cleanup")
+        self.cleanup_stack.append(cleanup_ctx)
         body_final = self._build_statements(stmt.body, current_block=with_header)
-        cleanup_block = self._create_block(block_type="basic_block", label="With Cleanup")
+        self.cleanup_stack.pop()
+
+        cleanup_block = self._create_block(block_type="basic_block", label=cleanup_label)
         if body_final and not body_final.is_unreachable and body_final.terminator_type == "fallthrough":
             self._add_edge(body_final.block_id, cleanup_block.block_id, edge_type="fallthrough")
 
+        if any(edge_type == "raise" for edge_type, _, _ in cleanup_ctx.pending_transfers):
+            self._add_limitation(
+                "Context-manager __exit__/__aexit__ exception suppression cannot be statically proven without execution"
+            )
+
+        self._emit_specialized_cleanups(
+            cleanup_ctx,
+            block_type="basic_block",
+            label_prefix=cleanup_label,
+        )
         return cleanup_block
 
     def _handle_try(self, stmt: ast.stmt, curr: BasicBlock) -> BasicBlock:
         self._add_limitation("Exception flow does not represent all statement-level implicit exceptions")
-        if getattr(stmt, "finalbody", None):
-            self._add_limitation("Finally cleanup transitions on abrupt control transfers (return/break/raise/continue) are summarized")
         handler_count = len(stmt.handlers)
         self._record_decision("except_handler", handler_count)
 
@@ -1278,6 +1589,13 @@ class CFGBuilder:
             self._add_edge(try_start.block_id, h_block.block_id, edge_type="except_dispatch", label="except")
 
         self.try_stack.append(_TryContext([h.block_id for h in handler_blocks], finally_block.block_id if stmt.finalbody else None))
+        cleanup_ctx = (
+            _CleanupContext(len(self.loop_stack), len(self.try_stack) - 1, edge_type="finally_cleanup")
+            if stmt.finalbody
+            else None
+        )
+        if cleanup_ctx is not None:
+            self.cleanup_stack.append(cleanup_ctx)
 
         try_final = self._build_statements(stmt.body, current_block=try_start)
         if stmt.orelse:
@@ -1296,12 +1614,21 @@ class CFGBuilder:
             if h_final and not h_final.is_unreachable and h_final.terminator_type == "fallthrough":
                 self._add_edge(h_final.block_id, finally_block.block_id, edge_type="fallthrough")
 
+        if cleanup_ctx is not None:
+            self.cleanup_stack.pop()
         self.try_stack.pop()
 
         if stmt.finalbody:
             fin_final = self._build_statements(stmt.finalbody, current_block=finally_block)
             if fin_final and not fin_final.is_unreachable and fin_final.terminator_type == "fallthrough":
                 self._add_edge(fin_final.block_id, join_block.block_id, edge_type="fallthrough")
+            if cleanup_ctx is not None:
+                self._emit_specialized_cleanups(
+                    cleanup_ctx,
+                    block_type="finally_block",
+                    label_prefix="Finally",
+                    body_stmts=stmt.finalbody,
+                )
 
         return join_block
 

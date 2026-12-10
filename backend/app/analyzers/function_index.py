@@ -5,6 +5,8 @@ from typing import Dict, Any, Iterator, List, Optional, Set, Tuple
 
 # ``except*`` (ast.TryStar) only exists on Python 3.11+.
 _TRY_NODES: Tuple[type, ...] = (ast.Try,) + ((ast.TryStar,) if hasattr(ast, "TryStar") else ())
+# ``type X = ...`` (ast.TypeAlias, PEP 695) only exists on Python 3.12+.
+_TYPE_ALIAS_NODES: Tuple[type, ...] = (ast.TypeAlias,) if hasattr(ast, "TypeAlias") else ()
 
 
 def iter_compound_suites(stmt: ast.stmt) -> Iterator[List[ast.stmt]]:
@@ -209,6 +211,138 @@ def iter_execution_nodes(
             queue.extend((child, kind) for child in ast.iter_child_nodes(node))
 
 
+def iter_binding_nodes(
+    statements: List[ast.stmt], *, eager_annotations: bool = True
+) -> Iterator[ast.AST]:
+    """Walks ``statements`` yielding every node that can bind a name in this scope.
+
+    Like ``iter_scope_nodes`` the walk stays inside a single lexical scope, but
+    the parts of a nested ``def``/``class``/``lambda`` that are evaluated where
+    the definition is written are still walked - decorators, default values
+    and, when annotations are eager (PEP 563/649), parameter and return
+    annotations - because an assignment expression there binds in *this* scope.
+    The nested body is skipped: it owns its own scope.
+
+    Comprehensions need no special case. Their iteration targets belong to the
+    comprehension's own scope and are not binding statements, so ``bound_names``
+    never extracts them, while an assignment expression inside a comprehension
+    binds in the containing scope (PEP 572) and is reached by the plain descent.
+    """
+    stack: List[ast.AST] = list(reversed(statements))
+    while stack:
+        node = stack.pop()
+        yield node
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            children: List[ast.AST] = list(node.decorator_list) + list(node.args.defaults)
+            children += [d for d in node.args.kw_defaults if d is not None]
+            if eager_annotations:
+                children += _function_annotations(node)
+        elif isinstance(node, ast.ClassDef):
+            children = list(node.decorator_list) + list(node.bases)
+            children += [kw.value for kw in node.keywords]
+        elif isinstance(node, ast.Lambda):
+            # Only the defaults run where the lambda is written; the body, and
+            # any binding it contains, belongs to the lambda's own scope.
+            children = list(node.args.defaults)
+            children += [d for d in node.args.kw_defaults if d is not None]
+        else:
+            children = list(ast.iter_child_nodes(node))
+        stack.extend(reversed(children))
+
+
+def _iter_target_names(target: ast.AST) -> Iterator[str]:
+    """Names bound by an assignment-style target expression.
+
+    ``Tuple``/``List`` targets destructure recursively, nested as deeply as
+    written, and a ``*rest`` target binds the starred name. ``obj.attr`` and
+    ``obj[key]`` targets mutate an object that already exists instead of
+    binding a name in this scope, so they bind nothing.
+    """
+    if isinstance(target, ast.Name):
+        yield target.id
+    elif isinstance(target, ast.Starred):
+        yield from _iter_target_names(target.value)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for element in target.elts:
+            yield from _iter_target_names(element)
+
+
+def _iter_alias_names(node: ast.AST, alias: ast.alias) -> Iterator[str]:
+    """The name an ``import`` alias binds in the importing scope.
+
+    ``import a.b.c`` binds only the top-level package name ``a``, because the
+    dotted path is reached through attributes of that one name. ``import
+    a.b as x`` and every ``from`` form bind the alias, or the imported name
+    when no alias is given.
+
+    ``from m import *`` binds names that are known only at run time, so no
+    lexical name is extracted for it - inventing one would be a guess. The
+    uncertainty it creates is modelled separately, against the global
+    functions it may replace; see
+    ``FunctionIndex._collect_wildcard_import_effects``.
+    """
+    if alias.asname:
+        yield alias.asname
+    elif alias.name == "*":
+        return
+    elif isinstance(node, ast.ImportFrom):
+        yield alias.name
+    else:
+        yield alias.name.split(".", 1)[0]
+
+
+def bound_names(node: ast.AST) -> List[str]:
+    """Names that ``node`` binds in the scope containing it.
+
+    Covers the binding constructs of the language reference: assignment
+    (plain, annotated, augmented and destructuring), ``for``/``async for``
+    targets, ``with``/``async with`` targets, ``except``/``except*`` handler
+    names, assignment expressions, ``match`` captures (``case name``,
+    ``*rest`` and ``**rest``), ``import`` aliases, and ``del``, which also
+    classifies a name as local to its scope.
+
+    ``def``/``class`` names are deliberately excluded. FunctionIndex already
+    tracks those as callables, and recording them as shadowing bindings would
+    hide legitimate nested-function and recursive call resolution.
+
+    The result describes function-scope semantics. One construct is scope
+    dependent: an annotation with no value (``x: int``) makes x local inside a
+    function (PEP 526) but binds nothing at module or class scope, where it
+    only records an entry in ``__annotations__``; callers at those scopes
+    filter it out.
+    """
+    if isinstance(node, (ast.Assign, ast.Delete)):
+        return [name for target in node.targets for name in _iter_target_names(target)]
+    if isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr)):
+        return list(_iter_target_names(node.target))
+    if isinstance(node, (ast.For, ast.AsyncFor)):
+        return list(_iter_target_names(node.target))
+    if isinstance(node, (ast.With, ast.AsyncWith)):
+        return [
+            name
+            for item in node.items
+            if item.optional_vars is not None
+            for name in _iter_target_names(item.optional_vars)
+        ]
+    if isinstance(node, ast.ExceptHandler):
+        # ``except E as name`` unbinds the name when the handler ends, but the
+        # name stays a local of the enclosing scope for the whole scope.
+        return [node.name] if node.name else []
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        return [name for alias in node.names for name in _iter_alias_names(node, alias)]
+    if isinstance(node, (ast.MatchAs, ast.MatchStar)):
+        # The ``_`` wildcard is a MatchAs with no name and captures nothing.
+        return [node.name] if node.name else []
+    if isinstance(node, ast.MatchMapping):
+        return [node.rest] if node.rest else []
+    if _TYPE_ALIAS_NODES and isinstance(node, _TYPE_ALIAS_NODES):
+        # ``type X = ...`` binds X where it is written; its value and type
+        # parameters live in their own lazily evaluated scopes, and an
+        # assignment expression is a syntax error inside them.
+        return list(_iter_target_names(node.name))
+    return []
+
+
 def _extract_parameters(args: ast.arguments) -> Dict[str, Any]:
     """Extract all five parameter categories from an ast.arguments node.
 
@@ -328,7 +462,13 @@ class FunctionInfo:
         # True when the definition sits inside an if/loop/with/try/match suite,
         # so whether (and which) binding exists depends on control flow.
         self.is_conditional = is_conditional
+        # Names lexically local to this scope (``global``/``nonlocal`` names
+        # are not local: those declarations select a different namespace).
         self.local_variables: Set[str] = set()
+        # Names that provably do not denote the module-level function of the
+        # same name here, so a call through them cannot be resolved to it.
+        # A superset of the local names: it also covers ``nonlocal`` names and
+        # globals this scope rebinds (see _record_scope_bindings).
         self.shadowed_names: Set[str] = set()
         self.is_recursive: bool = False
         self.call_sites: List[Any] = []
@@ -373,6 +513,19 @@ class FunctionIndex:
         self.name_origins: Dict[str, Set[str]] = {}
         # Class short name -> __init_subclass__ hooks defined on that class.
         self.init_subclass_hooks: Dict[str, List[FunctionInfo]] = {}
+        # ``(line, column)`` of each module-level ``from ... import *``, in
+        # execution order. The column matters because ``;`` puts several
+        # statements on one line.
+        self.wildcard_import_positions: List[Tuple[int, int]] = []
+        # Line spans of module-level loops containing one of those imports: a
+        # call written above the import still reaches it again on a later
+        # iteration, so its source position alone cannot clear it.
+        self.wildcard_reentrant_ranges: List[Tuple[int, int]] = []
+        # Indexed global function name -> the first line from which a
+        # module-level ``from ... import *`` may have replaced that binding,
+        # for the names still uncertain once the module has finished running.
+        # An entry means a rebinding is *possible*, never that one happened.
+        self.wildcard_uncertain_globals: Dict[str, int] = {}
         # Qualified origins the source rebinds through attribute assignment,
         # deletion or setattr() (e.g. ``dataclasses.dataclass = custom``).
         # The origin and everything under it is no longer trusted.
@@ -459,6 +612,10 @@ class FunctionIndex:
                 continue
             self.name_to_funcs.setdefault(func_info.name, []).append(func_info)
 
+        # 4b. A module-level wildcard import can replace an indexed global
+        #     function with an object that is unknown statically.
+        self._collect_wildcard_import_effects(tree)
+
         # 5. Detect local variables and shadowed function names
         self._detect_locals_and_shadowing()
 
@@ -505,6 +662,92 @@ class FunctionIndex:
             elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
                 bind(node.name, _SOURCE_BINDING)
         return origins
+
+    def _module_definition_lines(self, name: str) -> List[int]:
+        """Lines of the unconditional module-level definitions binding ``name``.
+
+        A definition inside an ``if``/``try``/loop suite is excluded: whether
+        it runs at all depends on control flow, so it cannot be relied on to
+        establish the module binding.
+        """
+        return [
+            func.lineno
+            for func in self.name_to_funcs.get(name, [])
+            if func.parent_scope_id == "<module>" and not func.is_conditional
+        ]
+
+    def _collect_wildcard_import_effects(self, tree: ast.Module) -> None:
+        """Records what module-level ``from ... import *`` statements put at risk.
+
+        A wildcard import binds whatever names the imported module exports,
+        which static analysis cannot know without importing it. Rather than
+        invent those names, three facts are recorded:
+
+        ``wildcard_import_positions``
+            the ``(line, column)`` where each import executes, in order.
+        ``wildcard_reentrant_ranges``
+            the line spans of module-level loops that contain one. A call
+            written above the import inside such a loop reaches it again on a
+            later iteration, so its position cannot clear it.
+        ``wildcard_uncertain_globals``
+            the indexed global functions still uncertain once the module has
+            finished executing, each mapped to the first line from which its
+            binding stopped being certain. An unconditional top-level ``def``
+            re-establishes certainty, because the module rebinds the name
+            itself when execution reaches it.
+
+        Methods and nested functions are left out. They are bound in a class
+        or function namespace, which a module-level wildcard import cannot
+        reach.
+
+        A wildcard import is just the binding node whose bound names cannot be
+        read, so the imports are found with the same ``iter_binding_nodes``
+        traversal the rest of the binding analysis uses: it stays inside the
+        module scope, covering the compound suites that run there and skipping
+        the ``def`` and ``class`` bodies - and Python allows ``import *`` at
+        module level only.
+        """
+        positions: List[Tuple[int, int]] = []
+        loops: List[ast.stmt] = []
+        for node in iter_binding_nodes(
+            tree.body, eager_annotations=self.eager_annotations
+        ):
+            if isinstance(node, ast.ImportFrom) and any(
+                alias.name == "*" for alias in node.names
+            ):
+                positions.append((node.lineno, node.col_offset))
+            elif isinstance(node, (ast.For, ast.AsyncFor, ast.While)):
+                loops.append(node)
+
+        self.wildcard_import_positions = sorted(positions)
+        if not self.wildcard_import_positions:
+            return
+
+        # A statement's line span is contiguous and ``import *`` is illegal
+        # inside a nested scope, so a module-level wildcard import whose line
+        # falls in a loop's span is inside that loop. The span covers a
+        # ``for ... else`` suite too, which only makes the answer safer.
+        for loop in loops:
+            end = getattr(loop, "end_lineno", None) or loop.lineno
+            if any(
+                loop.lineno <= line <= end
+                for line, _ in self.wildcard_import_positions
+            ):
+                self.wildcard_reentrant_ranges.append((loop.lineno, end))
+
+        for name, funcs in self.name_to_funcs.items():
+            if not any(func.parent_scope_id == "<module>" for func in funcs):
+                continue
+            # Line 0 stands for "no unconditional definition at all", so every
+            # wildcard import counts as later than it.
+            certain_from = max(self._module_definition_lines(name), default=0)
+            exposed = [
+                line
+                for line, _ in self.wildcard_import_positions
+                if line > certain_from
+            ]
+            if exposed:
+                self.wildcard_uncertain_globals[name] = exposed[0]
 
     def _collect_reassigned_origins(self, tree: ast.AST) -> Set[str]:
         """Origins rebound by the source through a module attribute.
@@ -805,17 +1048,15 @@ class FunctionIndex:
                     )
 
     def _detect_locals_and_shadowing(self):
-        """Walks each function body to discover local variable assignments and detect name shadowing."""
+        """Walks each scope to discover its local bindings and detect name shadowing."""
         known_function_names = set(self.name_to_funcs.keys())
 
         for func_info in self.functions.values():
             if func_info.func_id == "<module>":
-                # For module level, assignments create module-level variables
-                for stmt in self.module_statements:
-                    for target in self._extract_assignment_targets(stmt):
-                        func_info.local_variables.add(target)
-                        if target in known_function_names:
-                            func_info.shadowed_names.add(target)
+                # Module-level bindings are the module's global names.
+                self._record_scope_bindings(
+                    func_info, self.module_statements, known_function_names
+                )
                 continue
 
             node = func_info.node
@@ -828,35 +1069,155 @@ class FunctionIndex:
                 if p in known_function_names:
                     func_info.shadowed_names.add(p)
 
-            # Discover assigned variables within function body (not in nested
-            # defs, classes or lambdas, including those inside compound suites)
-            for child in iter_scope_nodes(node.body):
-                if isinstance(child, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
-                    for target in self._extract_assignment_targets(child):
-                        func_info.local_variables.add(target)
-                        if target in known_function_names:
-                            func_info.shadowed_names.add(target)
+            self._record_scope_bindings(func_info, node.body, known_function_names)
+
+    def _record_scope_bindings(
+        self,
+        func_info: FunctionInfo,
+        statements: List[ast.stmt],
+        known_function_names: Set[str],
+    ):
+        """Fills ``func_info``'s ``local_variables`` and ``shadowed_names``.
+
+        The two sets answer different questions. ``local_variables`` is the
+        lexical one: which names this scope owns. ``shadowed_names`` is the
+        resolution one: which names provably do not denote the module-level
+        function of the same name, so ``resolve_call`` must not link an edge
+        to it. A rebound global belongs to the second set only.
+
+        A name is local to the *whole* scope as soon as one binding construct
+        anywhere in it targets that name, even when the binding statement comes
+        after the use, so the suites of compound statements are all included
+        while nested scopes are excluded (see ``iter_binding_nodes``).
+        """
+        at_module_scope = func_info.func_id == "<module>"
+        declared_global: Set[str] = set()
+        declared_nonlocal: Set[str] = set()
+        bound: Set[str] = set()
+        for child in iter_binding_nodes(
+            statements, eager_annotations=self.eager_annotations
+        ):
+            if isinstance(child, ast.Global):
+                declared_global.update(child.names)
+            elif isinstance(child, ast.Nonlocal):
+                declared_nonlocal.update(child.names)
+            elif (
+                at_module_scope
+                and isinstance(child, ast.AnnAssign)
+                and child.value is None
+            ):
+                # ``x: int`` with no value makes x local inside a function
+                # (PEP 526), but at module scope it only records an entry in
+                # __annotations__ and leaves any existing binding in place.
+                continue
+            else:
+                bound.update(self._extract_assignment_targets(child))
+
+        if at_module_scope:
+            # At module scope the global namespace is the local namespace, so a
+            # ``global`` declaration does not change where a name is bound.
+            declared_global = set()
+
+        # Lexical classification: ``global x`` and ``nonlocal x`` bind x in
+        # another namespace, so x is not a local of this scope.
+        local_bindings = bound - declared_global - declared_nonlocal
+        func_info.local_variables.update(local_bindings)
+
+        # Resolution is blocked by more than lexical locals:
+        # - ``nonlocal x`` points x at an enclosing function's variable;
+        # - ``global x`` *plus* a binding of x here rebinds the module global
+        #   itself. The declaration only chooses the namespace, it does not
+        #   keep the original function bound, so after ``global f; f = cb`` (or
+        #   ``with ... as f``, ``del f``, ``import ... as f``) the name no
+        #   longer denotes the indexed function and the call target is unknown.
+        # A ``global x`` that never binds x is left resolvable: the module
+        # function is still what the name denotes.
+        unresolvable = (
+            local_bindings
+            | (declared_nonlocal - declared_global)
+            | (bound & declared_global)
+        )
+        func_info.shadowed_names.update(unresolvable & known_function_names)
 
     def _extract_assignment_targets(self, node: ast.AST) -> List[str]:
-        targets: List[str] = []
-        if isinstance(node, ast.Assign):
-            for t in node.targets:
-                if isinstance(t, ast.Name):
-                    targets.append(t.id)
-        elif isinstance(node, ast.AnnAssign):
-            if isinstance(node.target, ast.Name):
-                targets.append(node.target.id)
-        elif isinstance(node, ast.AugAssign):
-            if isinstance(node.target, ast.Name):
-                targets.append(node.target.id)
-        elif isinstance(node, (ast.For, ast.AsyncFor)):
-            if isinstance(node.target, ast.Name):
-                targets.append(node.target.id)
-            elif isinstance(node.target, ast.Tuple):
-                for elt in node.target.elts:
-                    if isinstance(elt, ast.Name):
-                        targets.append(elt.id)
-        return targets
+        """Names ``node`` binds in the scope containing it (see ``bound_names``)."""
+        return bound_names(node)
+
+    def _wildcard_may_rebind(
+        self, name: str, caller: FunctionInfo, call_position: Tuple[int, int]
+    ) -> bool:
+        """Whether a module-level ``import *`` may have replaced the global ``name`` here.
+
+        A function body carries one static resolution for all its invocations
+        and runs after module initialisation, so it is judged by the state the
+        module ends in.
+
+        Module-level code runs in statement order, so a module-level call is
+        judged where it runs: only the imports executing before it count, and
+        only an unconditional ``def`` between the last of those and the call
+        re-establishes the binding. Judging such a call by the end state would
+        be wrong in both directions - a later definition would clear a call
+        that ran while the imported binding was live, and an earlier call would
+        be blamed for an import it precedes. Positions are ``(line, column)``
+        because ``;`` puts several statements on one line, so
+        ``from m import *; f()`` and ``f(); from m import *`` differ.
+
+        A call inside a loop containing a wildcard import is reached again by a
+        later iteration, after everything the loop executes. Its boundary is
+        therefore the end of the outermost such loop, not the end of the
+        module: statements below the loop have not run yet, so a definition
+        there cannot establish what the call sees.
+        """
+        if caller.func_id != "<module>":
+            return name in self.wildcard_uncertain_globals
+
+        boundary = call_position
+        reentrant_ends = [
+            end
+            for start, end in self.wildcard_reentrant_ranges
+            if start <= call_position[0] <= end
+        ]
+        if reentrant_ends:
+            boundary = (max(reentrant_ends) + 1, 0)
+
+        imports_before = [
+            position
+            for position in self.wildcard_import_positions
+            if position < boundary
+        ]
+        if not imports_before:
+            return False
+        last_import = imports_before[-1]
+        # A module-level ``def`` cannot follow a ``;``, so column 0 is exact.
+        return not any(
+            last_import < (definition, 0) < boundary
+            for definition in self._module_definition_lines(name)
+        )
+
+    def _resolve_global_call(
+        self,
+        caller: FunctionInfo,
+        candidate: FunctionInfo,
+        name: str,
+        call_position: Tuple[int, int],
+    ) -> Tuple[Optional[FunctionInfo], Optional[str]]:
+        """``candidate`` as the call target, unless a wildcard import may have replaced it.
+
+        Only a module-level binding is at risk: a nested function is bound in
+        its enclosing function's scope and a method in its class namespace, so
+        both resolve unchanged whatever the module imports.
+        """
+        if (
+            candidate.parent_scope_id != "<module>"
+            or not self.wildcard_import_positions
+        ):
+            return candidate, None
+        if not self._wildcard_may_rebind(name, caller, call_position):
+            return candidate, None
+        # A possible rebinding, not a proven one: the name may still denote
+        # ``candidate`` at run time, which is why this is reported as ambiguous
+        # rather than as a shadowed name.
+        return None, f"ambiguous_wildcard_import:{name}"
 
     def resolve_call(
         self, caller_id: str, call_node: ast.Call
@@ -874,9 +1235,13 @@ class FunctionIndex:
             if callee_name in caller.shadowed_names:
                 return None, f"shadowed_name:{callee_name}"
 
-            # Check for direct self recursion
+            # Check for direct self recursion. The recursive call reads the
+            # name again at call time, so for a module-level function that is
+            # the same global lookup a wildcard import can intercept.
             if caller.name == callee_name and caller.func_id != "<module>":
-                return caller, None
+                return self._resolve_global_call(
+                    caller, caller, callee_name, (call_node.lineno, call_node.col_offset)
+                )
 
             # Check for nested functions defined directly inside caller
             # (including inside its if/loop/with/try/match suites)
@@ -889,17 +1254,26 @@ class FunctionIndex:
                 # one is bound depends on runtime control flow.
                 return None, f"ambiguous_candidates:{callee_name}"
             if children:
-                return children[0], None
+                return self._resolve_global_call(
+                    caller, children[0], callee_name, (call_node.lineno, call_node.col_offset)
+                )
 
             # Look up in module level functions
             candidates = self.name_to_funcs.get(callee_name, [])
             if len(candidates) == 1:
-                return candidates[0], None
+                return self._resolve_global_call(
+                    caller, candidates[0], callee_name, (call_node.lineno, call_node.col_offset)
+                )
             elif len(candidates) > 1:
                 # Disambiguate if one is a sibling in same scope
                 same_scope = [c for c in candidates if c.parent_scope_id == caller.parent_scope_id]
                 if len(same_scope) == 1:
-                    return same_scope[0], None
+                    return self._resolve_global_call(
+                        caller,
+                        same_scope[0],
+                        callee_name,
+                        (call_node.lineno, call_node.col_offset),
+                    )
                 return None, f"ambiguous_candidates:{callee_name}"
 
             # Known Python built-ins
@@ -928,5 +1302,5 @@ BUILTIN_OPERATIONS: Set[str] = {
     "len", "range", "enumerate", "zip", "min", "max", "sum", "sorted",
     "reversed", "map", "filter", "any", "all", "abs", "round", "int",
     "float", "str", "bool", "list", "dict", "set", "tuple", "print",
-    "next", "iter", "hash", "ord", "chr", "id", "repr"
+    "next", "iter", "anext", "aiter", "hash", "ord", "chr", "id", "repr"
 }
