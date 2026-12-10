@@ -453,6 +453,72 @@ def run(n):
     assert res.time_complexity == "O(n)"
 
 
+def test_polynomial_cancellation_leaves_linear_range(analyzer, parser):
+    """range(n * n + n - n * n) -> O(n) (quadratic terms cancel, remainder is linear)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n * n + n - n * n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(n)"
+
+
+def test_polynomial_exact_cancellation_constant_range(analyzer, parser):
+    """range(n * n - n * n) -> O(1) (exact cancellation leaves a constant bound)"""
+    code = """
+def run(n):
+    count = 0
+    for _ in range(n * n - n * n):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity == "O(1)"
+
+
+def test_unsupported_defined_call_in_range_arithmetic(analyzer, parser):
+    """range(foo(n) + 1) -> Unknown (call growth is not proven linear)"""
+    code = """
+def foo(n):
+    return n
+
+def run(n):
+    count = 0
+    for _ in range(foo(n) + 1):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
+def test_unsupported_defined_call_multiplier_range(analyzer, parser):
+    """range(foo(n) * 2) -> Unknown (call growth is not proven linear)"""
+    code = """
+def foo(n):
+    return n
+
+def run(n):
+    count = 0
+    for _ in range(foo(n) * 2):
+        count += 1
+    return count
+"""
+    tree, err = parser.parse_code(code)
+    assert err is None
+    res = analyzer.analyze(tree)
+    assert res.time_complexity.startswith("Unknown")
+
+
 def test_syntax_error_handling(parser):
     invalid_code = "def broken_func(:\n    return 42"
     tree, err = parser.parse_code(invalid_code)

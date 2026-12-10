@@ -352,93 +352,202 @@ class LoopAnalyzer:
         return "n", "O(n)", f"Iterating over elements of collection '{symbol}'.", iterable_str, False, 1.0
 
     def _classify_stop_expr(self, node: ast.AST) -> Optional[Tuple[str, str, float]]:
-        """Return (bound_symbol, big_o, dependent_degree) or None if growth cannot be established."""
-        if isinstance(node, ast.Constant):
-            if isinstance(node.value, bool):
-                return None
-            if isinstance(node.value, (int, float)):
-                return ("constant", "O(1)", 0.0)
+        """Return (bound_symbol, big_o, dependent_degree) or None if growth cannot be established.
+
+        The stop expression is first reduced to a polynomial (monomial ->
+        coefficient). Keeping the individual terms is essential for safe
+        cancellation: range(n * n + n - n * n) simplifies to O(n), it must
+        not collapse the equal-degree subtraction to a constant.
+        """
+        polynomial = self._stop_polynomial(node)
+        if polynomial is None:
             return None
+        return self._polynomial_bound(polynomial)
+
+    def _stop_polynomial(
+        self, node: ast.AST
+    ) -> Optional[Dict[Tuple[Tuple[Tuple[str, str], float], ...], float]]:
+        """Reduce a range stop expression to {monomial: coefficient} form.
+
+        A monomial is a tuple of ((kind, name), exponent) pairs in first-use
+        order, e.g. n * m -> ((("var", "n"), 1), (("var", "m"), 1)). The
+        empty monomial () is the constant term. Returns None when the growth
+        of any sub-expression cannot be established (unsupported calls or
+        operators), so the caller can report an explicit Unknown.
+        """
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool) or not isinstance(node.value, (int, float)):
+                return None
+            return {(): node.value} if node.value != 0 else {}
 
         if isinstance(node, ast.Name):
-            return (node.id, f"O({node.id})", 1.0)
+            return {((("var", node.id), 1),): 1}
 
         if isinstance(node, ast.Call):
-            return (self._extract_symbol(node), "O(n)", 1.0)
+            # Only len(<name>) has a statically proven linear bound. Every
+            # other call is unproven and must remain Unknown.
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id == "len"
+                and len(node.args) == 1
+                and not node.keywords
+                and isinstance(node.args[0], ast.Name)
+            ):
+                return {((("len", node.args[0].id), 1),): 1}
+            return None
+
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+            operand = self._stop_polynomial(node.operand)
+            if operand is None:
+                return None
+            if isinstance(node.op, ast.USub):
+                return {monomial: -coefficient for monomial, coefficient in operand.items()}
+            return operand
 
         if not isinstance(node, ast.BinOp):
             return None
 
-        left = self._classify_stop_expr(node.left)
-        right = self._classify_stop_expr(node.right)
+        left = self._stop_polynomial(node.left)
+        right = self._stop_polynomial(node.right)
         if left is None or right is None:
             return None
-        l_expr, _, l_deg = left
-        r_expr, _, r_deg = right
 
-        if isinstance(node.op, ast.Add):
-            if l_deg > r_deg:
-                return left
-            if r_deg > l_deg:
-                return right
-            if l_expr == r_expr:
-                return left
-            if l_deg == 1.0:
-                return (f"{l_expr}+{r_expr}", f"O({l_expr}+{r_expr})", 1.0)
-            return None
-
-        if isinstance(node.op, ast.Sub):
-            if l_deg != r_deg:
-                return left if l_deg > r_deg else right
-            if l_expr == r_expr:
-                return ("constant", "O(1)", 0.0)
-            return None
+        if isinstance(node.op, (ast.Add, ast.Sub)):
+            sign = 1 if isinstance(node.op, ast.Add) else -1
+            result = dict(left)
+            for monomial, coefficient in right.items():
+                merged = result.get(monomial, 0) + sign * coefficient
+                if merged == 0:
+                    result.pop(monomial, None)
+                else:
+                    result[monomial] = merged
+            return result
 
         if isinstance(node.op, ast.Mult):
-            if l_deg == 0.0:
-                return right
-            if r_deg == 0.0:
-                return left
-            if l_expr == r_expr:
-                # Only bare symbols carry a polynomial degree through the
-                # bound_symbol contract (n*n -> "n" degree 2). Combined
-                # expressions such as (n+m)*(n+m) are not representable.
-                if not l_expr.isidentifier():
-                    return None
-                degree = l_deg + r_deg
-                if degree == 2:
-                    big_o = f"O({l_expr}²)"
-                elif degree == 3:
-                    big_o = f"O({l_expr}³)"
-                else:
-                    exp = int(degree) if float(degree).is_integer() else degree
-                    big_o = f"O({l_expr}^{exp})"
-                return (l_expr, big_o, degree)
-            if (
-                l_deg == 1.0
-                and r_deg == 1.0
-                and l_expr.isidentifier()
-                and r_expr.isidentifier()
-            ):
-                return (f"{l_expr}*{r_expr}", f"O({l_expr}*{r_expr})", 1.0)
-            return None
+            if len(left) * len(right) > 256:
+                return None
+            result: Dict[Tuple[Tuple[Tuple[str, str], float], ...], float] = {}
+            for l_monomial, l_coefficient in left.items():
+                for r_monomial, r_coefficient in right.items():
+                    monomial = self._merge_stop_monomials(l_monomial, r_monomial)
+                    coefficient = result.get(monomial, 0) + l_coefficient * r_coefficient
+                    if coefficient == 0:
+                        result.pop(monomial, None)
+                    else:
+                        result[monomial] = coefficient
+                    if len(result) > 256:
+                        return None
+            return result
 
         if isinstance(node.op, ast.Pow):
             if not isinstance(node.left, ast.Name) or not isinstance(node.right, ast.Constant):
                 return None
             exp_val = node.right.value
-            if isinstance(exp_val, bool) or not isinstance(exp_val, (int, float)):
+            if isinstance(exp_val, bool) or not isinstance(exp_val, (int, float)) or exp_val < 0:
                 return None
-            base = node.left.id
-            if exp_val == 0:
-                return ("constant", "O(1)", 0.0)
-            if exp_val < 0:
-                return None
-            exp_str = int(exp_val) if float(exp_val).is_integer() else exp_val
-            return (base, f"O({base}^{exp_str})", float(exp_val))
+            exponent = self._normalize_stop_exponent(exp_val)
+            if exponent == 0:
+                return {(): 1}
+            return {((("var", node.left.id), exponent),): 1}
 
         # Division / floor-division / modulo and every other operator (bitwise
         # ops, shifts, ...) cannot be classified statically.
+        return None
+
+    @staticmethod
+    def _normalize_stop_exponent(value: float) -> float:
+        return int(value) if float(value).is_integer() else value
+
+    @staticmethod
+    def _merge_stop_monomials(
+        left: Tuple[Tuple[Tuple[str, str], float], ...],
+        right: Tuple[Tuple[Tuple[str, str], float], ...],
+    ) -> Tuple[Tuple[Tuple[str, str], float], ...]:
+        exponents: Dict[Tuple[str, str], float] = {}
+        order: List[Tuple[str, str]] = []
+        for atom, exponent in left + right:
+            if atom not in exponents:
+                order.append(atom)
+                exponents[atom] = exponent
+            else:
+                exponents[atom] += exponent
+        return tuple(
+            (atom, LoopAnalyzer._normalize_stop_exponent(exponents[atom]))
+            for atom in order
+            if exponents[atom] != 0
+        )
+
+    @staticmethod
+    def _polynomial_bound(
+        polynomial: Dict[Tuple[Tuple[Tuple[str, str], float], ...], float]
+    ) -> Optional[Tuple[str, str, float]]:
+        """Map a reduced stop polynomial to its dominant bound, if representable."""
+
+        def monomial_degree(monomial: Tuple[Tuple[Tuple[str, str], float], ...]) -> float:
+            return sum(exponent for _atom, exponent in monomial)
+
+        def represent(
+            monomial: Tuple[Tuple[Tuple[str, str], float], ...]
+        ) -> Optional[Tuple[str, str, float]]:
+            if not monomial:
+                return ("constant", "O(1)", 0.0)
+            if len(monomial) == 1:
+                (kind, name), exponent = monomial[0]
+                if exponent == 1:
+                    if kind == "len":
+                        return (name, "O(n)", 1.0)
+                    return (name, f"O({name})", 1.0)
+                if exponent == 2:
+                    return (name, f"O({name}²)", 2.0)
+                if exponent == 3:
+                    return (name, f"O({name}³)", 3.0)
+                exp_str = int(exponent) if float(exponent).is_integer() else exponent
+                return (name, f"O({name}^{exp_str})", float(exponent))
+            if all(exponent == 1 for _atom, exponent in monomial):
+                expr = "*".join(name for (_kind, name), _exponent in monomial)
+                return (expr, f"O({expr})", 1.0)
+            return None
+
+        if not polynomial:
+            return ("constant", "O(1)", 0.0)
+
+        max_degree = max(monomial_degree(monomial) for monomial in polynomial)
+        if max_degree == 0:
+            return ("constant", "O(1)", 0.0)
+
+        dominant = [
+            (monomial, coefficient)
+            for monomial, coefficient in polynomial.items()
+            if monomial_degree(monomial) == max_degree
+        ]
+        if len(dominant) == 1:
+            return represent(dominant[0][0])
+
+        if all(coefficient > 0 for _monomial, coefficient in dominant):
+            if max_degree == 1:
+                parts = []
+                for monomial, _coefficient in dominant:
+                    represented = represent(monomial)
+                    if represented is None:
+                        return None
+                    parts.append(represented[0])
+                expr = "+".join(parts)
+                return (expr, f"O({expr})", 1.0)
+            if all(
+                len(monomial) > 1 and all(exponent == 1 for _atom, exponent in monomial)
+                for monomial, _coefficient in dominant
+            ):
+                parts = []
+                for monomial, _coefficient in dominant:
+                    represented = represent(monomial)
+                    if represented is None:
+                        return None
+                    parts.append(represented[0])
+                expr = "+".join(parts)
+                return (expr, f"O({expr})", 1.0)
+
+        # Several distinct dominant terms (e.g. n * n + m * m, n - m) have no
+        # single representable bound under the bound_symbol contract.
         return None
 
     @staticmethod
